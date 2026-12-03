@@ -45,14 +45,23 @@ fn timeouts(role: ClientRole) -> (Option<Duration>, Option<Duration>) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StoredCookie {
+    name: String,
+    value: String,
+    secure: bool,
+    path: String,
+    expires_at: Option<i64>,
+}
+
 pub struct Http {
     /// 解析用：严格跳转策略 + 总时限。
     pub client: Client,
     /// 下载用：跳转策略可被 `AM_ALLOW_DOWNGRADE=1` 放宽，且**没有总时限**。
     download: Client,
-    /// host → (cookie name, value). Stored per name so a repeated `Set-Cookie`
-    /// replaces the old value instead of piling up duplicate pairs.
-    cookies: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Host-only cookies. Domain attributes are deliberately ignored rather than
+    /// risking a cookie being sent to a broader set of hosts than intended.
+    cookies: Mutex<HashMap<String, Vec<StoredCookie>>>,
     pub token: Option<String>,
 }
 
@@ -139,6 +148,11 @@ fn build_client(
     if let Some(t) = read {
         b = b.read_timeout(t);
     }
+    if role == ClientRole::Download {
+        // Download bytes must stay byte-exact: transparent decompression would
+        // make Content-Length and Range offsets describe different byte streams.
+        b = b.no_gzip().no_brotli().no_deflate().referer(false);
+    }
     if !proxy.trim().is_empty() {
         b = b.proxy(
             reqwest::Proxy::all(proxy.trim()).map_err(|e| format!("代理地址无效: {e}"))?,
@@ -169,25 +183,31 @@ impl Http {
         &self.download
     }
 
-    fn cookie_for(&self, host: &str) -> Option<String> {
-        let jar = self.cookies.lock().ok()?;
-        let pairs = jar.get(host)?;
+    fn cookie_for(&self, url: &str) -> Option<String> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_lowercase();
+        let path = parsed.path();
+        let secure = parsed.scheme() == "https";
+        let now = crate::util::now_secs();
+        let mut jar = self.cookies.lock().ok()?;
+        let cookies = jar.get_mut(&host)?;
+        cookies.retain(|c| c.expires_at.map(|at| at > now).unwrap_or(true));
+        let pairs: Vec<String> = cookies
+            .iter()
+            .filter(|c| (!c.secure || secure) && cookie_path_matches(path, &c.path))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
         if pairs.is_empty() {
-            return None;
+            None
+        } else {
+            Some(pairs.join("; "))
         }
-        Some(
-            pairs
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
     }
 
     /// Cookies gathered for the host of `url` — download requests reuse them so
     /// that links behind an anti-bot cookie challenge keep working.
     pub fn cookies_for(&self, url: &str) -> Option<String> {
-        self.cookie_for(&crate::util::host_of(url))
+        self.cookie_for(url)
     }
 
     /// Store the cookies handed out by `resp` under the host that actually served
@@ -206,19 +226,13 @@ impl Http {
         let entry = jar.entry(host).or_default();
         for hv in resp.headers().get_all(reqwest::header::SET_COOKIE) {
             let Ok(s) = hv.to_str() else { continue };
-            let Some(pair) = s.split(';').next() else {
-                continue;
-            };
-            let Some((name, value)) = pair.split_once('=') else {
-                continue;
-            };
-            let (name, value) = (name.trim(), value.trim());
-            if name.is_empty() {
-                continue;
-            }
-            match entry.iter_mut().find(|(k, _)| k == name) {
-                Some(slot) => slot.1 = value.to_string(),
-                None => entry.push((name.to_string(), value.to_string())),
+            let Some(cookie) = parse_set_cookie(s) else { continue };
+            match entry
+                .iter_mut()
+                .find(|old| old.name == cookie.name && old.path == cookie.path)
+            {
+                Some(slot) => *slot = cookie,
+                None => entry.push(cookie),
             }
         }
     }
@@ -239,7 +253,7 @@ impl Http {
                 .get(url)
                 .header(ACCEPT, accept.unwrap_or("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"))
                 .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
-            if let Some(c) = self.cookie_for(&host) {
+            if let Some(c) = self.cookie_for(url) {
                 req = req.header(COOKIE, c);
             }
             if let Some(t) = &self.token {
@@ -367,8 +381,47 @@ async fn read_body(mut resp: reqwest::Response, max: usize) -> Result<String, St
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || request_path[cookie_path.len()..].starts_with('/')))
+}
+
+fn parse_set_cookie(value: &str) -> Option<StoredCookie> {
+    let mut parts = value.split(';');
+    let (name, value) = parts.next()?.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut secure = false;
+    let mut path = "/".to_string();
+    let mut expires_at = None;
+    for part in parts {
+        let part = part.trim();
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        if key.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if key.eq_ignore_ascii_case("path") && value.starts_with('/') {
+            path = value.to_string();
+        } else if key.eq_ignore_ascii_case("max-age") {
+            if let Ok(seconds) = value.parse::<i64>() {
+                expires_at = Some(crate::util::now_secs().saturating_add(seconds));
+            }
+        }
+    }
+    Some(StoredCookie {
+        name: name.to_string(),
+        value: value.trim().to_string(),
+        secure,
+        path,
+        expires_at,
+    })
+}
+
 /// `Retry-After` in seconds, clamped so a server cannot park the resolve queue.
-fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+pub fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     let secs = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)?
@@ -418,6 +471,39 @@ mod tests {
 
     fn urls(list: &[&str]) -> Vec<reqwest::Url> {
         list.iter().map(|u| reqwest::Url::parse(u).unwrap()).collect()
+    }
+
+    #[test]
+    fn parses_cookie_security_attributes() {
+        let cookie = parse_set_cookie("sid=abc; Secure; Path=/downloads; Max-Age=60").unwrap();
+        assert_eq!(cookie.name, "sid");
+        assert_eq!(cookie.value, "abc");
+        assert!(cookie.secure);
+        assert_eq!(cookie.path, "/downloads");
+        assert!(cookie.expires_at.is_some());
+        assert!(cookie_path_matches("/downloads/a.zip", "/downloads"));
+        assert!(!cookie_path_matches("/downloads-other/a.zip", "/downloads"));
+    }
+
+    #[test]
+    fn cookies_respect_secure_and_path() {
+        let http = Http::new("", None).unwrap();
+        http.cookies.lock().unwrap().insert(
+            "example.com".into(),
+            vec![StoredCookie {
+                name: "sid".into(),
+                value: "abc".into(),
+                secure: true,
+                path: "/downloads".into(),
+                expires_at: None,
+            }],
+        );
+        assert_eq!(
+            http.cookies_for("https://example.com/downloads/a.zip"),
+            Some("sid=abc".into())
+        );
+        assert_eq!(http.cookies_for("http://example.com/downloads/a.zip"), None);
+        assert_eq!(http.cookies_for("https://example.com/other/a.zip"), None);
     }
 
     #[test]

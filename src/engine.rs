@@ -3,13 +3,13 @@
 //! All I/O happens on a shared tokio runtime; the UI talks to it through an
 //! `mpsc` channel and never blocks.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
-use crate::download::{self, DlSpec, Progress};
+use crate::download::{self, DownloadControl, DlSpec, Progress};
 use crate::http::Http;
 use crate::model::{Release, Track};
 
@@ -53,7 +53,7 @@ pub enum UiMsg {
 }
 
 pub struct Engine {
-    pub tx: Sender<UiMsg>,
+    pub tx: SyncSender<UiMsg>,
     pub rx: Receiver<UiMsg>,
     rt: Arc<Runtime>,
     resolve_sem: Arc<Semaphore>,
@@ -62,7 +62,7 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         let rt = Runtime::new().expect("tokio runtime");
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(256);
         Self {
             tx,
             rx,
@@ -95,15 +95,17 @@ impl Engine {
         &self,
         http: Arc<Http>,
         spec: DlSpec,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-        paused: Arc<std::sync::atomic::AtomicBool>,
+        control: Arc<DownloadControl>,
     ) {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let id = spec.id.clone();
             let tx_prog = tx.clone();
-            let outcome = download::run(&http, &spec, cancel, paused, move |p| {
-                let _ = tx_prog.send(UiMsg::DlProgress {
+            let outcome = download::run(&http, &spec, control, move |p| {
+                // Progress is coalesced by the UI; dropping a stale sample is
+                // better than blocking the network worker or growing an
+                // unbounded queue while the window is busy.
+                let _ = tx_prog.try_send(UiMsg::DlProgress {
                     id: id.clone(),
                     p,
                 });

@@ -15,9 +15,7 @@ mod util;
 
 fn main() {
     install_panic_dialog();
-    if std::env::var("AM_DEBUG").is_ok() || std::env::var("AM_LOG").is_ok() {
-        install_logger();
-    }
+    install_logger();
     if std::env::args().any(|a| a == "--check") {
         headless_check();
         return;
@@ -129,7 +127,6 @@ fn fetch_probe(url: &str, save: Option<&str>) {
 /// End-to-end download smoke test: resolves the first GitHub item, downloads its
 /// Windows asset into `./.selftest` and verifies the published SHA-256.
 fn download_cli(track_filter: Option<&str>, asset_filter: Option<&str>) {
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     let store = store::Store::load();
@@ -204,10 +201,9 @@ fn download_cli(track_filter: Option<&str>, asset_filter: Option<&str>) {
         sha256: asset.sha256.clone(),
         referer: None,
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(download::DownloadControl::default());
     let last = std::sync::Mutex::new(std::time::Instant::now());
-    let outcome = rt.block_on(download::run(&http, &spec, cancel, paused, |p| {
+    let outcome = rt.block_on(download::run(&http, &spec, control, |p| {
         if let Ok(mut l) = last.lock() {
             if l.elapsed() > std::time::Duration::from_millis(600) {
                 println!(
@@ -299,19 +295,55 @@ fn headless_check() {
     }
 }
 
-/// Diagnostic logger (only active with `AM_DEBUG` / `AM_LOG`).
+/// File logger. Windows GUI builds have no console, so stderr-only diagnostics
+/// disappear exactly when they are most useful.
 fn install_logger() {
-    struct Stderr;
-    impl log::Log for Stderr {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    struct FileLogger(Mutex<Option<std::fs::File>>);
+    impl log::Log for FileLogger {
         fn enabled(&self, _: &log::Metadata<'_>) -> bool {
             true
         }
         fn log(&self, record: &log::Record<'_>) {
-            eprintln!("[{:?}] {}: {}", record.level(), record.target(), record.args());
+            if let Ok(mut file) = self.0.lock() {
+                if let Some(file) = file.as_mut() {
+                    let ts = crate::util::now_secs();
+                    let _ = writeln!(
+                        file,
+                        "{} {:?} {}: {}",
+                        crate::util::fmt_date(ts),
+                        record.level(),
+                        record.target(),
+                        record.args()
+                    );
+                }
+            }
         }
-        fn flush(&self) {}
+        fn flush(&self) {
+            if let Ok(mut file) = self.0.lock() {
+                if let Some(file) = file.as_mut() {
+                    let _ = file.flush();
+                }
+            }
+        }
     }
-    static LOGGER: Stderr = Stderr;
+
+    static LOGGER: FileLogger = FileLogger(Mutex::new(None));
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::store::data_dir().join("app-monitor.log"))
+    {
+        if let Ok(mut logger) = LOGGER.0.lock() {
+            *logger = Some(file);
+        }
+    }
     let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Debug);
+    log::set_max_level(if std::env::var("AM_DEBUG").is_ok() {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    });
 }

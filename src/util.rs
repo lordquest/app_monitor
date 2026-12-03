@@ -550,6 +550,19 @@ pub fn host_of(url: &str) -> String {
         .to_lowercase()
 }
 
+/// Remove credentials, query strings and fragments before a URL is shown or
+/// persisted. Signed download URLs often carry their access token in the query.
+pub fn redact_url(url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    url.split(['?', '#']).next().unwrap_or(url).to_string()
+}
+
 pub fn is_github_host(host: &str) -> bool {
     host == "github.com" || host == "www.github.com"
 }
@@ -604,6 +617,14 @@ mod tests {
         assert_eq!(
             decode_base64("aHR0cHM6Ly9wYW4ucXVhcmsuY24vcy85YzM2MWZlMmIwY2M=").as_deref(),
             Some("https://pan.quark.cn/s/9c361fe2b0cc")
+        );
+    }
+
+    #[test]
+    fn redacts_signed_urls() {
+        assert_eq!(
+            redact_url("https://user:pass@example.com/file.zip?token=secret#part"),
+            "https://example.com/file.zip"
         );
     }
 

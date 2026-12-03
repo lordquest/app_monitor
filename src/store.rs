@@ -1,6 +1,7 @@
 //! JSON persistence next to the executable (portable) with a per-user fallback.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use crate::model::{Config, DownloadRecord, Track};
@@ -151,11 +152,21 @@ fn backup_stamp() -> String {
     format!("{day}-{hm}{:02}Z", ts.rem_euclid(60))
 }
 
+static JSON_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 fn write_json<T: serde::Serialize + ?Sized>(name: &str, value: &T) {
     let path = data_dir().join(name);
-    let tmp = path.with_extension("json.tmp");
-    let Ok(text) = serde_json::to_string_pretty(value) else {
-        return;
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        JSON_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let text = match serde_json::to_string_pretty(value) {
+        Ok(text) => text,
+        Err(e) => {
+            log::warn!("序列化 {name} 失败: {e}");
+            return;
+        }
     };
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -167,11 +178,17 @@ fn write_json<T: serde::Serialize + ?Sized>(name: &str, value: &T) {
         opts.mode(0o600);
     }
     use std::io::Write;
-    if let Ok(mut f) = opts.open(&tmp) {
-        if f.write_all(text.as_bytes()).is_ok() {
-            drop(f);
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let result = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log::warn!("写入 {name} 失败: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

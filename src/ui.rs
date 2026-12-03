@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use gpui::{
     relative, rgb, size,
 };
 
-use crate::download::DlSpec;
+use crate::download::{DownloadControl, DlSpec};
 use crate::engine::{Engine, UiMsg};
 use crate::http::Http;
 use crate::i18n::{self, t};
@@ -46,6 +46,7 @@ use crate::util;
 /// （150% 时 1 逻辑像素 = 1.5 物理像素）。这里管的是另一件事：11 逻辑像素
 /// 在 4K 屏上照样嫌小，用户得能自己把它调大。
 static SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // f32 1.0 的位模式
+static NEXT_DL_ID: AtomicU64 = AtomicU64::new(1);
 
 const SCALE_MIN: f32 = 0.8;
 const SCALE_MAX: f32 = 1.8;
@@ -82,6 +83,7 @@ fn sp(n: f32) -> Pixels {
 pub enum TaskStatus {
     Queued,
     Running,
+    Pausing,
     Paused,
     Done,
     Failed,
@@ -93,6 +95,7 @@ impl TaskStatus {
         match self {
             TaskStatus::Queued => t("排队中", "queued"),
             TaskStatus::Running => t("下载中", "downloading"),
+            TaskStatus::Pausing => t("暂停中", "pausing"),
             TaskStatus::Paused => t("已暂停", "paused"),
             TaskStatus::Done => t("已完成", "done"),
             TaskStatus::Failed => t("失败", "failed"),
@@ -113,8 +116,10 @@ struct DlTask {
     error: Option<String>,
     path: Option<String>,
     started_at: i64,
-    cancel: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
+    control: Arc<DownloadControl>,
+    /// True from spawn until the terminal UiMsg arrives. Pausing/canceling can
+    /// change the visible status earlier, but the worker still owns a slot.
+    worker_active: bool,
 }
 
 impl DlTask {
@@ -129,8 +134,8 @@ impl DlTask {
             error: None,
             path: None,
             started_at: util::now_secs(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            paused: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(DownloadControl::default()),
+            worker_active: false,
         }
     }
 
@@ -191,7 +196,10 @@ fn keep_on_disk(vers: Vec<DoneVersion>) -> Vec<DoneVersion> {
 
 /// 这条子任务是不是还「没结束」（排队、进行中、暂停都算）。
 fn is_live(s: TaskStatus) -> bool {
-    matches!(s, TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused)
+    matches!(
+        s,
+        TaskStatus::Running | TaskStatus::Queued | TaskStatus::Pausing | TaskStatus::Paused
+    )
 }
 
 /// 同一条追踪项下多条任务的**合计**进度与配色。
@@ -210,7 +218,10 @@ fn aggregate(tasks: &[&DlTask]) -> (f32, u32) {
     // 有一条在跑就是「进行中」的主色；全暂停给橙色；只剩排队则是灰的。
     let color = if tasks.iter().any(|t| t.status == TaskStatus::Running) {
         ACCENT
-    } else if tasks.iter().any(|t| t.status == TaskStatus::Paused) {
+    } else if tasks
+        .iter()
+        .any(|t| matches!(t.status, TaskStatus::Pausing | TaskStatus::Paused))
+    {
         ORANGE
     } else {
         MUTED
@@ -223,7 +234,7 @@ fn status_color(s: TaskStatus) -> u32 {
         TaskStatus::Running => ACCENT,
         TaskStatus::Done => GREEN,
         TaskStatus::Failed => RED,
-        TaskStatus::Paused => ORANGE,
+        TaskStatus::Pausing | TaskStatus::Paused => ORANGE,
         TaskStatus::Canceled => FAINT,
         TaskStatus::Queued => MUTED,
     }
@@ -1165,6 +1176,7 @@ impl App {
 
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
+        let mut tracks_changed = false;
         // 「浏览…」的对话框在独立线程里跑（见 pick_dir），结果从这里收。
         // 这里跑在正常的事件循环里、没有持有借用，所以不会撞上重入 panic。
         let picked: Option<Option<String>> = match self.dir_pick_rx.as_ref() {
@@ -1197,6 +1209,7 @@ impl App {
                         t.release = Some(*release);
                     }
                     changed = true;
+                    tracks_changed = true;
                 }
                 UiMsg::ResolveFailed(id, err) => {
                     self.resolving.remove(&id);
@@ -1205,13 +1218,19 @@ impl App {
                         t.last_error = Some(err);
                     }
                     changed = true;
+                    tracks_changed = true;
                 }
                 UiMsg::DlProgress { id, p } => {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
-                        task.status = TaskStatus::Running;
-                        task.downloaded = p.downloaded;
-                        task.total = p.total;
-                        task.speed = p.speed;
+                        if task.worker_active {
+                            task.downloaded = p.downloaded;
+                            task.total = p.total;
+                            task.speed = if task.status == TaskStatus::Running {
+                                p.speed
+                            } else {
+                                0.0
+                            };
+                        }
                     }
                     changed = true;
                 }
@@ -1224,6 +1243,7 @@ impl App {
                 } => {
                     let mut snap = None;
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
+                        task.worker_active = false;
                         task.status = TaskStatus::Done;
                         task.sha_ok = sha_ok;
                         task.downloaded = downloaded;
@@ -1269,6 +1289,7 @@ impl App {
                 } => {
                     let mut snap = None;
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
+                        task.worker_active = false;
                         task.status = TaskStatus::Failed;
                         task.error = Some(error.clone());
                         task.downloaded = downloaded;
@@ -1289,6 +1310,7 @@ impl App {
                 } => {
                     let mut snap = None;
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
+                        task.worker_active = false;
                         task.status = if paused {
                             TaskStatus::Paused
                         } else {
@@ -1319,8 +1341,10 @@ impl App {
                 }
             }
         }
-        if changed {
+        if tracks_changed {
             crate::store::write_tracks(&self.tracks);
+        }
+        if changed {
             // 一个任务结束后空出了并发位，后面的排队项该动起来了。
             self.pump_queue(cx);
             cx.notify();
@@ -1447,8 +1471,9 @@ impl App {
             page_url.trim().to_string()
         };
         let id = format!(
-            "dl-{}",
-            util::now_secs() as u128 * 1000 + (self.tasks.len() as u128 % 1000)
+            "dl-{}-{}",
+            util::now_secs(),
+            NEXT_DL_ID.fetch_add(1, Ordering::Relaxed)
         );
         let spec = DlSpec {
             id,
@@ -1464,7 +1489,13 @@ impl App {
         if self
             .tasks
             .iter()
-            .any(|t| t.spec.url == spec.url && matches!(t.status, TaskStatus::Running | TaskStatus::Queued))
+            .any(|t| {
+                t.spec.url == spec.url
+                    && matches!(
+                        t.status,
+                        TaskStatus::Running | TaskStatus::Queued | TaskStatus::Pausing | TaskStatus::Paused
+                    )
+            })
         {
             self.toast(t("该文件已在下载队列中", "That file is already in the download queue"), cx);
             return;
@@ -1487,26 +1518,22 @@ impl App {
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
         let max = self.cfg.max_concurrent.max(1);
-        let running = self
-            .tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Running)
-            .count();
+        let running = self.tasks.iter().filter(|t| t.worker_active).count();
         let mut started = false;
         for i in (0..self.tasks.len()).rev() {
             if running + usize::from(started) >= max {
                 break;
             }
-            if self.tasks[i].status != TaskStatus::Queued {
+            if self.tasks[i].status != TaskStatus::Queued || self.tasks[i].control.is_canceled() {
                 continue;
             }
             let task = &mut self.tasks[i];
             task.status = TaskStatus::Running;
+            task.worker_active = true;
             self.engine.start_download(
                 self.http.clone(),
                 task.spec.clone(),
-                task.cancel.clone(),
-                task.paused.clone(),
+                task.control.clone(),
             );
             started = true;
         }
@@ -1519,31 +1546,49 @@ impl App {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
             match t.status {
                 TaskStatus::Running => {
-                    t.paused.store(true, Ordering::Relaxed);
-                    t.status = TaskStatus::Paused;
+                    t.control.pause_now();
+                    t.status = TaskStatus::Pausing;
                 }
-                TaskStatus::Paused => {
-                    t.paused.store(false, Ordering::Relaxed);
-                    t.status = TaskStatus::Running;
+                TaskStatus::Paused if !t.worker_active => {
+                    // The old worker has fully exited and released the `.part`
+                    // lock. Start a fresh worker with a fresh control signal.
+                    t.control = Arc::new(DownloadControl::default());
+                    t.status = TaskStatus::Queued;
                 }
                 _ => {}
             }
-            cx.notify();
         }
+        self.pump_queue(cx);
+        cx.notify();
     }
 
     fn cancel_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut snap = None;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
-            t.cancel.store(true, Ordering::Relaxed);
-            t.paused.store(false, Ordering::Relaxed);
+            match t.status {
+                TaskStatus::Queued | TaskStatus::Paused => {
+                    t.control.cancel_now();
+                    t.status = TaskStatus::Canceled;
+                    t.speed = 0.0;
+                    snap = Some(t.clone());
+                }
+                TaskStatus::Running | TaskStatus::Pausing => {
+                    t.control.cancel_now();
+                    t.status = TaskStatus::Canceled;
+                    t.speed = 0.0;
+                }
+                _ => {}
+            }
         }
+        if let Some(task) = snap {
+            self.record_history(&task, RecordStatus::Canceled, None);
+        }
+        self.pump_queue(cx);
         cx.notify();
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        self.tasks.retain(|t| {
-            matches!(t.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused)
-        });
+        self.tasks.retain(|t| t.worker_active || is_live(t.status));
         // 队列被清空时顺手收起：否则下一次下载会让这个空面板自己又弹出来，
         // 而用户上次是主动关掉它的。
         if self.tasks.is_empty() {
@@ -1980,7 +2025,7 @@ impl App {
             app: task.spec.app.clone(),
             file: task.spec.file.clone(),
             version: task.spec.version.clone(),
-            url: task.spec.url.clone(),
+            url: util::redact_url(&task.spec.url),
             path: task.path.clone().unwrap_or_default(),
             size: task.downloaded,
             started_at: task.started_at,
@@ -1996,14 +2041,13 @@ impl App {
 
     fn retry_task(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.spec.id == id) {
-            if matches!(t.status, TaskStatus::Failed | TaskStatus::Canceled) {
+            if matches!(t.status, TaskStatus::Failed | TaskStatus::Canceled) && !t.worker_active {
                 t.status = TaskStatus::Queued;
                 t.error = None;
                 t.sha_ok = None;
                 t.speed = 0.0;
                 t.started_at = util::now_secs();
-                t.cancel = Arc::new(AtomicBool::new(false));
-                t.paused = Arc::new(AtomicBool::new(false));
+                t.control = Arc::new(DownloadControl::default());
                 // 已落盘的 .part 会被 download::run 自动续上，不必清零进度。
             }
         }
@@ -3222,12 +3266,7 @@ impl App {
     fn active_count(&self) -> usize {
         self.tasks
             .iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Running | TaskStatus::Queued | TaskStatus::Paused
-                )
-            })
+            .filter(|t| t.worker_active || matches!(t.status, TaskStatus::Queued | TaskStatus::Paused))
             .count()
     }
 
@@ -3946,6 +3985,12 @@ impl App {
                         .error
                         .clone()
                         .unwrap_or_else(|| t("下载失败", "download failed").into()),
+                    TaskStatus::Pausing => tf!(
+                        "正在暂停 · {} / {}",
+                        "pausing · {} / {}",
+                        util::fmt_bytes(task.downloaded),
+                        util::fmt_bytes(task.total)
+                    ),
                     TaskStatus::Paused => tf!(
                         "已暂停 · {} / {}",
                         "paused · {} / {}",
