@@ -215,10 +215,11 @@ impl Http {
     /// redirect the two differ, and keying by the request host sent one site's
     /// cookies to another.
     fn store_cookies(&self, resp: &reqwest::Response) {
-        let host = crate::util::host_of(resp.url().as_str());
-        if host.is_empty() {
+        // Round-trip through Url like `cookie_for` does: `host_of` keeps `:port`,
+        // which would file cookies under a key no request ever looks up.
+        let Some(host) = resp.url().host_str().map(str::to_lowercase) else {
             return;
-        }
+        };
         let mut jar = match self.cookies.lock() {
             Ok(j) => j,
             Err(_) => return,
@@ -246,6 +247,9 @@ impl Http {
     pub async fn get_text_opts(&self, url: &str, accept: Option<&str>) -> Result<Fetched, String> {
         let host = crate::util::host_of(url);
         let mut attempt = 0;
+        // 站点的人机校验只自动过一遍；带着新票据再被拦，就是真的过不去，
+        // 继续循环只会把超时和限流额度耗光。
+        let mut challenge_solved = false;
         loop {
             attempt += 1;
             let mut req = self
@@ -311,12 +315,64 @@ impl Http {
                 });
             }
             let body = read_body(resp, MAX_TEXT_BODY).await?;
+            // 有些拦截页是 HTTP 200 + 一页 HTML（masuit.org 的 JS 挑战就是这样），
+            // 状态码看不出问题，只能看正文。不处理的话会被当成「搜索结果为空」，
+            // 用户看到的是站点没收录，实际是请求压根没到内容页。
+            if let Some(kind) = hard_challenge(&body) {
+                return Err(format!(
+                    "该站点开启了人机验证（{kind}），程序无法自动通过；请在浏览器中打开该页面"
+                ));
+            }
+            if let Some(token) = js_challenge_token(&body) {
+                if challenge_solved {
+                    return Err("该站点的人机验证未能通过（已自动提交一次），请稍后重试".into());
+                }
+                challenge_solved = true;
+                self.solve_js_challenge(&final_url, &token).await?;
+                continue;
+            }
             return Ok(Fetched {
                 final_url,
                 status: status.as_u16(),
                 body,
             });
         }
+    }
+
+    /// 提交 masuit.org（Masuit.MyBlogs 的 FirewallAttribute）的 JS 挑战。
+    ///
+    /// 挑战页把防伪 token 放在隐藏表单里，页面脚本取它 POST 到同源 `/challenge`；
+    /// 服务端在会话里记一笔并下发 `ChallengeBypass` 票据 Cookie，之后带 Cookie
+    /// 重新 GET 即可。这里照做，请求头里的 Origin / Referer 也按浏览器补齐。
+    async fn solve_js_challenge(&self, page_url: &str, token: &str) -> Result<(), String> {
+        let parsed = reqwest::Url::parse(page_url).map_err(|_| "挑战页地址无效".to_string())?;
+        // origin 串要带非默认端口（mock、镜像端口都会用到），host_str 会丢掉它。
+        let origin = parsed.origin().ascii_serialization();
+        let challenge_url = format!("{origin}/challenge");
+        let token_enc = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
+        let body = format!("__RequestVerificationToken={token_enc}");
+        let mut req = self
+            .client
+            .post(&challenge_url)
+            .header(ACCEPT, "*/*")
+            .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("Origin", &origin)
+            .header("Referer", page_url)
+            .body(body);
+        if let Some(c) = self.cookie_for(&challenge_url) {
+            req = req.header(COOKIE, c);
+        }
+        let resp = req.send().await.map_err(describe_reqwest)?;
+        let status = resp.status();
+        self.store_cookies(&resp);
+        if !status.is_success() {
+            return Err(format!(
+                "该站点的人机验证提交失败（HTTP {}），请稍后重试",
+                status.as_u16()
+            ));
+        }
+        Ok(())
     }
 
     pub async fn get_json(&self, url: &str) -> Result<String, String> {
@@ -418,6 +474,49 @@ fn parse_set_cookie(value: &str) -> Option<StoredCookie> {
         path,
         expires_at,
     })
+}
+
+/// 识别 masuit.org 等 Masuit.MyBlogs 站点的人机校验页（它们都是 HTTP 200 的普通
+/// HTML，拦在 FirewallAttribute 里）。
+///
+/// JS 挑战可以自动通过：返回 `Some(防伪 token)`；图形验证码和 Cloudflare Turnstile
+/// 需要真人交互，返回 `None`，由 [`hard_challenge`] 给出明确提示。
+fn js_challenge_token(body: &str) -> Option<String> {
+    let marker = body.contains("正在检测您的浏览器环境")
+        || (body.contains("正在检查浏览器") && body.contains("js-challenge"));
+    if !marker || !body.contains("/challenge") {
+        return None;
+    }
+    // `<input name="__RequestVerificationToken" type="hidden" value="…">`；
+    // Razor 输出的属性顺序是 name 在前，这里两种顺序都认。
+    let tag = regex::Regex::new(
+        r#"(?is)<input\b[^>]*name\s*=\s*["']__RequestVerificationToken["'][^>]*>"#,
+    )
+    .ok()?
+    .find(body)?
+    .as_str();
+    let value = regex::Regex::new(r#"(?is)value\s*=\s*["']([^"']+)["']"#)
+        .ok()?
+        .captures(tag)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// 需要真人才能通过的校验页：拿到明确类型，便于告诉用户为什么抓不到。
+fn hard_challenge(body: &str) -> Option<&'static str> {
+    if body.contains("继续访问请输入验证码") {
+        return Some("图形验证码");
+    }
+    if body.contains("正在验证客户端环境") && body.contains("turnstile") {
+        return Some("Cloudflare Turnstile");
+    }
+    None
 }
 
 /// `Retry-After` in seconds, clamped so a server cannot park the resolve queue.
@@ -599,5 +698,156 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("重定向次数过多"), "实际错误: {err}");
+    }
+
+    /// masuit.org 的拦截页都是 200 的正常 HTML，只能看正文分辨；
+    /// 普通页面里出现防伪 token 也不该被误判成挑战页。
+    #[test]
+    fn recognizes_masuit_challenge_pages() {
+        let js = r#"<title>正在检测您的浏览器环境，请稍候......</title>
+            <form><input name="__RequestVerificationToken" type="hidden" value="CfDJ8abc_DEF-123" /></form>
+            <script>window.fetch("/challenge", { method: 'POST' })</script>"#;
+        assert_eq!(
+            js_challenge_token(js).as_deref(),
+            Some("CfDJ8abc_DEF-123")
+        );
+        assert!(hard_challenge(js).is_none());
+
+        let normal = r#"<title>搜索结果</title><form><input name="__RequestVerificationToken" value="x"></form></html>"#;
+        assert!(js_challenge_token(normal).is_none());
+
+        assert_eq!(
+            hard_challenge("<title>继续访问请输入验证码</title>"),
+            Some("图形验证码")
+        );
+        let turnstile = r#"<title>正在验证客户端环境，请稍候......</title>
+            <div class="cf-turnstile"></div>
+            <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>"#;
+        assert_eq!(hard_challenge(turnstile), Some("Cloudflare Turnstile"));
+    }
+
+    /// 端到端：模拟 masuit.org 的 JS 挑战 —— 首次 GET 收到 200 的挑战页，
+    /// 程序拿 token 与防伪 Cookie 去 POST /challenge，拿到票据 Cookie 后再 GET
+    /// 才拿到真正的搜索页。三种请求都必须真的发生。
+    #[tokio::test]
+    async fn js_challenge_is_solved_and_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen_srv = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                // 真站点是 keep-alive；mock 也必须能复用连接，否则 reqwest 对 POST
+                // 撞上刚关闭的连接会报连接失败（非幂等请求不会自动重试）。
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let mut head_end = 0usize;
+                    let mut content_len = 0usize;
+                    loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            head_end = pos + 4;
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if buf.len() >= head_end + content_len {
+                                break;
+                            }
+                        }
+                        let n = match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if head_end == 0 || buf.len() < head_end + content_len {
+                        break;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..head_end + content_len]).to_string();
+                    buf.drain(..head_end + content_len);
+                    let first = head.lines().next().unwrap_or_default().to_string();
+                    let cookie = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("cookie").then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    seen_srv.lock().unwrap().push(format!("{first} | {cookie}"));
+
+                    let (extra, out_body): (&str, &str) = if first.starts_with("POST /challenge") {
+                        if body.contains("__RequestVerificationToken=tok123")
+                            && cookie.contains(".AspNetCore.Antiforgery.abc=af1")
+                        {
+                            // 真站点的票据带 Secure；这里走 http 的本地 mock，去掉才能被携带。
+                            ("Set-Cookie: ChallengeBypass=ticket1; HttpOnly; Path=/\r\n", "ok")
+                        } else {
+                            ("", "bad")
+                        }
+                    } else if cookie.contains("ChallengeBypass=ticket1") {
+                        ("", "<title>搜索结果 - HWiNFO</title><a class=\"article-title\" href=\"/1555?kw=HWiNFO\">HWiNFO 8.60</a>")
+                    } else {
+                        (
+                            "Set-Cookie: .AspNetCore.Antiforgery.abc=af1; Path=/; HttpOnly\r\n",
+                            r#"<title>正在检测您的浏览器环境，请稍候......</title>
+                        <form><input name="__RequestVerificationToken" type="hidden" value="tok123" /></form>
+                        <script>window.fetch("/challenge", { method: 'POST' })</script>"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra}Content-Length: {}\r\n\r\n{out_body}",
+                        out_body.len()
+                    );
+                    if s.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let http = Http::new("", None).unwrap();
+        let got = match http
+            .get_text(&format!("http://127.0.0.1:{port}/search?wd=HWiNFO"))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => panic!("err={e}\nseen={:?}", seen.lock().unwrap()),
+        };
+        assert!(got.body.contains("HWiNFO 8.60"), "{}", got.body);
+        let log = seen.lock().unwrap().join("\n");
+        assert_eq!(seen.lock().unwrap().len(), 3, "应经过挑战→提交→重试:\n{log}");
+    }
+
+    /// 图形验证码 / Turnstile 这类真人交互页要给出明确原因，不能当普通页面解析。
+    #[tokio::test]
+    async fn hard_challenge_reports_clear_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let page = "<title>继续访问请输入验证码</title>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let http = Http::new("", None).unwrap();
+        let err = http
+            .get_text(&format!("http://127.0.0.1:{port}/search?wd=x"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("人机验证") && err.contains("图形验证码"), "实际错误: {err}");
     }
 }
