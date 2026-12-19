@@ -200,6 +200,7 @@ fn download_cli(track_filter: Option<&str>, asset_filter: Option<&str>) {
         url: asset.url.clone(),
         dir: std::path::PathBuf::from("./.selftest"),
         sha256: asset.sha256.clone(),
+        size: asset.size,
         referer: None,
     };
     let control = Arc::new(download::DownloadControl::default());

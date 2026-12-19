@@ -5,11 +5,17 @@
 //!   (when GitHub published a digest) SHA-256 verified;
 //! * a `.part` left behind by a cancelled/paused task is resumed with `Range`
 //!   on the next run, which is also how "暂停 → 继续" works;
+//! * files of 4 MiB+ that answer `Range` are fetched as parallel segments
+//!   (`PartMeta` v2 records each segment's progress, so resume stays per-segment);
+//! * GitHub release assets first race the official URL against mirror prefixes on
+//!   a 128 KiB range probe and keep the fastest valid source (206, same size, same
+//!   leading bytes); a mirror segment that fails switches back to the official URL
+//!   for its remaining bytes, and the final SHA-256 is always checked;
 //! * progress is pushed to the UI at most ~7 times per second.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +45,9 @@ pub struct DlSpec {
     pub url: String,
     pub dir: PathBuf,
     pub sha256: Option<String>,
+    /// Size published by the release metadata, when known. Lets us skip the
+    /// Range probe for files clearly too small to benefit from parallel fetches.
+    pub size: Option<u64>,
     /// Page the link was found on. Download sites routinely reject a request
     /// without a matching `Referer`, so it travels with the spec.
     pub referer: Option<String>,
@@ -113,7 +122,6 @@ pub async fn run<F>(
 where
     F: FnMut(Progress),
 {
-    let mut last_total;
     if control.is_canceled() {
         return canceled_outcome(&control, 0, 0);
     }
@@ -147,6 +155,36 @@ where
             }
         }
     };
+    // 大文件先试分片并发（GitHub 资产再叠加最快的镜像）；不支持 Range、太小，
+    // 或者是从旧版单流断点续传的，原样交给单流循环。
+    let target = match try_parallel(
+        http,
+        spec,
+        &control,
+        expected.as_deref(),
+        target,
+        &mut on_progress,
+    )
+    .await
+    {
+        Ok(outcome) => return outcome,
+        Err(target) => target,
+    };
+    run_single(http, spec, control, expected, target, on_progress).await
+}
+
+async fn run_single<F>(
+    http: &Http,
+    spec: &DlSpec,
+    control: Arc<DownloadControl>,
+    expected: Option<String>,
+    target: Target,
+    mut on_progress: F,
+) -> Outcome
+where
+    F: FnMut(Progress),
+{
+    let mut last_total;
     let Target {
         final_path,
         part_path,
@@ -427,6 +465,7 @@ where
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string()),
             total: (total > 0).then_some(total),
+            segments: None,
         };
         if let Err(e) = write_part_meta(&part_path, &next_meta).await {
             return Outcome::Failed {
@@ -610,6 +649,937 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// 分片并发下载 + 下载源测速
+// ---------------------------------------------------------------------------
+
+/// 小于这个大小不做分片：先探测、再切片的额外往返不划算。
+const PARALLEL_MIN_SIZE: u64 = 4 * 1024 * 1024;
+/// 测速时每个源只取开头这么一小段。
+const PROBE_BYTES: u64 = 128 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
+/// 一个分片连续失败几次后放弃（镜像失败会先切回官方，不计入这个次数）。
+const SEGMENT_MAX_FAILS: u32 = 4;
+
+/// GitHub 资产加速镜像。服务质量波动很大、域名也常换，所以每个都只是「候选」：
+/// 下载前实测，只接受 206、文件大小一致、开头字节摘要一致的那个。
+const MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://ghproxy.imciel.com/",
+    "https://ghfast.top/",
+    "https://github.moeyy.xyz/",
+    "https://ghproxy.cc/",
+    "https://gh-proxy.net/",
+    "https://gh.ddlc.top/",
+];
+
+fn is_github_release(url: &str) -> bool {
+    let host = crate::util::host_of(url);
+    (host == "github.com" || host == "www.github.com") && url.contains("/releases/download/")
+}
+
+/// `AM_NO_MIRROR=1` 关闭镜像测速（官方多连接仍然保留）。
+fn mirrors_enabled() -> bool {
+    match std::env::var("AM_NO_MIRROR") {
+        Ok(v) => {
+            let v = v.trim();
+            v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")
+        }
+        Err(_) => true,
+    }
+}
+
+/// 候选下载源：官方在前；只有 GitHub 资产才追加镜像。
+/// 「是否允许走镜像」还要求有 SHA-256：镜像经第三方转发，下完必须能校验。
+fn source_candidates(url: &str, allow_mirrors: bool) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if allow_mirrors && is_github_release(url) {
+        for p in MIRROR_PREFIXES {
+            out.push(format!("{p}{url}"));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct ProbeSample {
+    url: String,
+    bytes: u64,
+    elapsed: Duration,
+    total: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    /// 开头那几个探测字节的摘要：用来确认镜像给的是同一个文件。
+    digest: [u8; 32],
+}
+
+impl ProbeSample {
+    fn speed(&self) -> f64 {
+        self.bytes as f64 / self.elapsed.as_secs_f64().max(0.001)
+    }
+}
+
+async fn probe_url(
+    client: &reqwest::Client,
+    url: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+) -> Option<ProbeSample> {
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+    let mut req = client
+        .get(url)
+        .header(
+            reqwest::header::RANGE,
+            format!("bytes=0-{}", PROBE_BYTES - 1),
+        )
+        .header(reqwest::header::ACCEPT, "*/*")
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .header(reqwest::header::USER_AGENT, http::UA);
+    if let Some(r) = referer {
+        req = req.header(reqwest::header::REFERER, r);
+    }
+    if let Some(c) = cookie {
+        req = req.header(reqwest::header::COOKIE, c);
+    }
+    let resp = tokio::time::timeout_at(deadline, req.send())
+        .await
+        .ok()?
+        .ok()?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)?;
+    if range.start != 0 || range.total == 0 {
+        return None;
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let want = PROBE_BYTES.min(range.total);
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut stream = resp.bytes_stream();
+    while bytes < want {
+        let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let Some(Ok(chunk)) = next else { break };
+        let take = (want - bytes).min(chunk.len() as u64) as usize;
+        hasher.update(&chunk[..take]);
+        bytes += take as u64;
+    }
+    // 至少要有 64 KiB（或整个文件），否则可能只是个立刻断流的错误页。
+    let min_bytes = (64 * 1024u64).min(range.total);
+    if bytes == 0 || bytes < min_bytes {
+        return None;
+    }
+    Some(ProbeSample {
+        url: url.to_string(),
+        bytes,
+        elapsed: started.elapsed(),
+        total: range.total,
+        etag,
+        last_modified,
+        digest: hasher.finalize().into(),
+    })
+}
+
+/// 并发探测所有候选源，收集到截止时间（或全部返回）为止，然后挑最快的。
+async fn probe_sources(
+    http: &Http,
+    spec: &DlSpec,
+    expected_total: Option<u64>,
+    allow_mirrors: bool,
+) -> Option<ProbeSample> {
+    let candidates = source_candidates(&spec.url, allow_mirrors && spec.sha256.is_some());
+    let official = spec.url.clone();
+    let referer = spec.referer.as_deref().map(crate::util::redact_url);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<ProbeSample>>();
+    for url in &candidates {
+        let tx = tx.clone();
+        let client = http.download_client().clone();
+        let url_owned = url.clone();
+        let is_official = url == &official;
+        // 登录 Cookie / Referer 只给官方地址；不要把站点的凭据转给第三方镜像。
+        let referer = if is_official { referer.clone() } else { None };
+        let cookie = if is_official {
+            http.cookies_for(url)
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            let sample =
+                probe_url(&client, &url_owned, referer.as_deref(), cookie.as_deref()).await;
+            let _ = tx.send(sample);
+        });
+    }
+    drop(tx);
+    let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT + Duration::from_millis(150);
+    let mut samples = Vec::new();
+    let mut pending = candidates.len();
+    while pending > 0 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(Some(s))) => {
+                samples.push(s);
+                pending -= 1;
+            }
+            Ok(Some(None)) => pending -= 1,
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    choose_sample(samples, &official, expected_total)
+}
+
+/// 从探测结果里挑最快的源。
+///
+/// * 官方探测成功时，镜像必须和官方同大小、开头字节摘要一致才可用；
+/// * 官方与最快的镜像差距在 10% 以内就用官方（少一个中间商）；
+/// * 官方探测失败时（被墙/超时），只要镜像符合 `expected_total` 且下载带
+///   SHA-256 校验，就允许直接采用镜像。
+fn choose_sample(
+    samples: Vec<ProbeSample>,
+    official: &str,
+    expected_total: Option<u64>,
+) -> Option<ProbeSample> {
+    let official_sample = samples.iter().find(|s| s.url == official).cloned();
+    let ref_total = official_sample
+        .as_ref()
+        .map(|s| s.total)
+        .or(expected_total)
+        .or_else(|| samples.first().map(|s| s.total))?;
+    let official_digest = official_sample.as_ref().map(|s| s.digest);
+    let best = samples
+        .into_iter()
+        .filter(|s| s.total == ref_total)
+        .filter(|s| s.url == official || official_digest.is_none_or(|d| d == s.digest))
+        .max_by(|a, b| {
+            a.speed()
+                .partial_cmp(&b.speed())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    if let Some(off) = official_sample.filter(|o| o.speed() * 1.10 >= best.speed()) {
+        return Some(off);
+    }
+    Some(best)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SegmentState {
+    /// 闭开区间 `[start, end)`。
+    start: u64,
+    end: u64,
+    /// 分片内已经落盘的字节数。
+    done: u64,
+}
+
+fn plan_segments(total: u64, conns: usize) -> Vec<SegmentState> {
+    let n = conns.max(1) as u64;
+    let chunk = total / n;
+    if chunk == 0 {
+        return vec![SegmentState {
+            start: 0,
+            end: total,
+            done: 0,
+        }];
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    let mut start = 0u64;
+    for i in 0..n {
+        let end = if i + 1 == n { total } else { start + chunk };
+        if end > start {
+            out.push(SegmentState {
+                start,
+                end,
+                done: 0,
+            });
+        }
+        start = end;
+    }
+    out
+}
+
+fn parallel_conns(total: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    if total >= 64 * MIB {
+        8
+    } else if total >= 16 * MIB {
+        6
+    } else {
+        4
+    }
+}
+
+fn segments_valid(segs: &[SegmentState], total: u64) -> bool {
+    let mut cursor = 0u64;
+    for s in segs {
+        if s.start != cursor || s.end <= s.start || s.done > s.end - s.start {
+            return false;
+        }
+        cursor = s.end;
+    }
+    cursor == total && !segs.is_empty()
+}
+
+fn sum_slots(slots: &[AtomicU64]) -> u64 {
+    slots.iter().map(|s| s.load(Ordering::Relaxed)).sum()
+}
+
+fn snapshot_segments(segments: &[SegmentState], slots: &[AtomicU64]) -> Vec<SegmentState> {
+    segments
+        .iter()
+        .zip(slots)
+        .map(|(s, slot)| SegmentState {
+            start: s.start,
+            end: s.end,
+            done: slot.load(Ordering::Relaxed).min(s.end - s.start),
+        })
+        .collect()
+}
+
+struct WorkerArgs {
+    client: reqwest::Client,
+    part_path: PathBuf,
+    /// 测速胜出的源（可能是镜像）。
+    primary: String,
+    /// 官方地址：镜像分片失败时，同一个分片改从官方续上。
+    fallback: String,
+    referer: Option<String>,
+    cookie: Option<String>,
+    control: Arc<DownloadControl>,
+    done: Arc<Vec<AtomicU64>>,
+    total: u64,
+}
+
+async fn flush_segment(
+    file: &mut tokio::fs::File,
+    pending: &mut Vec<u8>,
+    seg_start: u64,
+    done: &mut u64,
+    slot: &AtomicU64,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    file.seek(std::io::SeekFrom::Start(seg_start + *done))
+        .await
+        .map_err(|e| format!("写入分片失败: {e}"))?;
+    file.write_all(pending)
+        .await
+        .map_err(|e| format!("写入分片失败: {e}"))?;
+    *done += pending.len() as u64;
+    pending.clear();
+    slot.store(*done, Ordering::Relaxed);
+    Ok(())
+}
+
+async fn sleep_or_stop(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    control: &DownloadControl,
+    duration: Duration,
+) -> bool {
+    if *stop.borrow() || control.is_canceled() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => true,
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+/// 下载一个分片：从 `seg.start + seg.done` 开始请求 `Range`，按偏移写进 `.part`。
+/// 镜像源出错（连接失败 / 非 206 / Content-Range 不对）立即对剩余部分切到官方；
+/// 官方也连续失败 `SEGMENT_MAX_FAILS` 次才放弃。
+async fn run_segment(
+    idx: usize,
+    seg: SegmentState,
+    a: Arc<WorkerArgs>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&a.part_path)
+        .await
+        .map_err(|e| format!("打开分片文件失败: {e}"))?;
+    let seg_len = seg.end - seg.start;
+    let mut done = seg.done.min(seg_len);
+    a.done[idx].store(done, Ordering::Relaxed);
+    let mut use_fallback = a.primary == a.fallback;
+    let mut failures = 0u32;
+    let mut pending: Vec<u8> = Vec::with_capacity(WRITE_BUFFER_SIZE);
+
+    while done < seg_len {
+        if *stop.borrow() || a.control.is_canceled() {
+            flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+            return Ok(());
+        }
+        let start = seg.start + done;
+        let end = seg.end - 1;
+        let url = if use_fallback {
+            a.fallback.as_str()
+        } else {
+            a.primary.as_str()
+        };
+        let official = url == a.fallback;
+        let mut req = a
+            .client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .header(reqwest::header::ACCEPT, "*/*")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::USER_AGENT, http::UA);
+        if official {
+            if let Some(r) = a.referer.as_deref() {
+                req = req.header(reqwest::header::REFERER, r);
+            }
+            if let Some(c) = a.cookie.as_deref() {
+                req = req.header(reqwest::header::COOKIE, c);
+            }
+        }
+        let send = tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+                return Ok(());
+            }
+            r = req.send() => r,
+        };
+        let resp = match send {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = format!("分片 {} 请求失败: {}", idx, http::describe_reqwest(e));
+                if !use_fallback && a.primary != a.fallback {
+                    use_fallback = true;
+                    failures = 0;
+                    log::warn!("{reason}，该分片改用官方地址");
+                    continue;
+                }
+                failures += 1;
+                if failures >= SEGMENT_MAX_FAILS {
+                    return Err(reason);
+                }
+                if sleep_or_stop(
+                    stop,
+                    &a.control,
+                    Duration::from_millis(400 * failures as u64),
+                )
+                .await
+                {
+                    flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx])
+                        .await?;
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let status = resp.status();
+        let range_ok = status == reqwest::StatusCode::PARTIAL_CONTENT
+            && resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .is_some_and(|r| r.start == start && r.end == end && r.total == a.total);
+        if !range_ok {
+            if !use_fallback && a.primary != a.fallback {
+                use_fallback = true;
+                failures = 0;
+                log::warn!(
+                    "分片 {} 的源返回 HTTP {}（或 Range 不匹配），改用官方地址",
+                    idx,
+                    status.as_u16()
+                );
+                continue;
+            }
+            failures += 1;
+            if failures >= SEGMENT_MAX_FAILS {
+                return Err(format!(
+                    "分片 {} 返回异常响应 HTTP {}",
+                    idx,
+                    status.as_u16()
+                ));
+            }
+            if sleep_or_stop(
+                stop,
+                &a.control,
+                Duration::from_millis(400 * failures as u64),
+            )
+            .await
+            {
+                flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+                return Ok(());
+            }
+            continue;
+        }
+        failures = 0;
+        let before = done;
+        let mut stream = resp.bytes_stream();
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {
+                    flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+                    return Ok(());
+                }
+                next = stream.next() => {
+                    match next {
+                        None => break,
+                        Some(Err(e)) => {
+                            log::warn!(
+                                "分片 {} 传输中断（{}），将续传该分片的剩余部分",
+                                idx,
+                                http::describe_reqwest(e)
+                            );
+                            break;
+                        }
+                        Some(Ok(chunk)) => {
+                            pending.extend_from_slice(&chunk);
+                            if pending.len() >= WRITE_BUFFER_SIZE {
+                                flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+        if done >= seg_len {
+            return Ok(());
+        }
+        if done > before {
+            // 这次已经拿到一部分：接着请求剩余部分，不算失败。
+            continue;
+        }
+        // 毫无进展：镜像优先切官方，否则退避重试。
+        if !use_fallback && a.primary != a.fallback {
+            use_fallback = true;
+            failures = 0;
+            log::warn!("分片 {} 未取得数据，改用官方地址", idx);
+            continue;
+        }
+        failures += 1;
+        if failures >= SEGMENT_MAX_FAILS {
+            return Err(format!("分片 {} 下载失败（连接无进展）", idx));
+        }
+        if sleep_or_stop(
+            stop,
+            &a.control,
+            Duration::from_millis(400 * failures as u64),
+        )
+        .await
+        {
+            flush_segment(&mut file, &mut pending, seg.start, &mut done, &a.done[idx]).await?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// 尝试分片并发下载。
+///
+/// * `Ok(outcome)`：本次下载已经走完（完成 / 取消 / 失败，断点留着可续）；
+/// * `Err(target)`：不适合分片（文件太小、服务器不支持 Range、旧版单流断点），
+///   调用方原样走单流循环；此时 `.part` 与元数据都还没动过。
+async fn try_parallel<F>(
+    http: &Http,
+    spec: &DlSpec,
+    control: &Arc<DownloadControl>,
+    expected: Option<&str>,
+    target: Target,
+    on_progress: &mut F,
+) -> Result<Outcome, Target>
+where
+    F: FnMut(Progress),
+{
+    // 分片续传的 .part（meta v2）必须继续走并发；旧版单流断点仍交给单流循环。
+    let resuming = target
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.version >= 2 && m.segments.is_some());
+    if !resuming {
+        if target.resume_len > 0 {
+            return Err(target);
+        }
+        let big_enough =
+            is_github_release(&spec.url) || spec.size.is_some_and(|s| s >= PARALLEL_MIN_SIZE);
+        if !big_enough || spec.size.is_some_and(|s| s < PARALLEL_MIN_SIZE) {
+            return Err(target);
+        }
+    }
+    let expected_total = target.meta.as_ref().and_then(|m| m.total);
+
+    let Some(sample) = probe_sources(http, spec, expected_total, mirrors_enabled()).await else {
+        if resuming {
+            let downloaded = target
+                .meta
+                .as_ref()
+                .and_then(|m| m.segments.as_ref())
+                .map(|segs| segs.iter().map(|s| s.done).sum())
+                .unwrap_or(0);
+            let total = expected_total.unwrap_or(0);
+            return Ok(Outcome::Failed {
+                error: "无法连接下载源；已保留断点，可稍后点击「继续」".into(),
+                downloaded,
+                total,
+            });
+        }
+        return Err(target);
+    };
+    let total = sample.total;
+    if control.is_canceled() {
+        // 测速期间用户点了暂停/取消：没动过 .part（新任务）或保留原断点（续传）。
+        if resuming {
+            let downloaded = target
+                .meta
+                .as_ref()
+                .and_then(|m| m.segments.as_ref())
+                .map(|segs| segs.iter().map(|s| s.done).sum())
+                .unwrap_or(0);
+            return Ok(Outcome::Canceled {
+                paused: control.is_paused(),
+                downloaded,
+                total: expected_total.unwrap_or(total),
+            });
+        }
+        return Err(target);
+    }
+    if total < PARALLEL_MIN_SIZE {
+        if resuming {
+            // 远端文件变小了，原来的分片布局没有意义；丢掉旧断点，让调用方重来。
+            let _ = tokio::fs::remove_file(part_meta_path(&target.part_path)).await;
+            if let Err(e) = target.file.set_len(0).await {
+                return Ok(Outcome::Failed {
+                    error: format!("重置断点失败: {e}"),
+                    downloaded: 0,
+                    total,
+                });
+            }
+        }
+        return Err(target);
+    }
+
+    let Target {
+        final_path,
+        part_path,
+        file,
+        resume_len: _,
+        meta,
+        guard: _guard,
+    } = target;
+    // 分片 worker 各自开句柄按偏移写；这里先关掉占位句柄，Windows 上发布重命名才不会被挡。
+    drop(file);
+
+    let mut segments = if resuming {
+        meta.as_ref()
+            .and_then(|m| m.segments.clone())
+            .filter(|segs| expected_total == Some(total) && segments_valid(segs, total))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if segments.is_empty() {
+        segments = plan_segments(total, parallel_conns(total));
+        // 远端文件变了或旧内容不可用：从头写。
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .await
+        {
+            Ok(f) => {
+                if let Err(e) = f.set_len(0).await {
+                    return Ok(Outcome::Failed {
+                        error: format!("重置分片文件失败: {e}"),
+                        downloaded: 0,
+                        total,
+                    });
+                }
+            }
+            Err(e) => {
+                return Ok(Outcome::Failed {
+                    error: format!("打开分片文件失败: {e}"),
+                    downloaded: 0,
+                    total,
+                })
+            }
+        }
+    }
+    // 预分配最终大小：分片按偏移写，不依赖写入顺序。
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&part_path)
+        .await
+    {
+        Ok(f) => {
+            if let Err(e) = f.set_len(total).await {
+                return Ok(Outcome::Failed {
+                    error: format!("预分配下载文件失败: {e}"),
+                    downloaded: segments.iter().map(|s| s.done).sum(),
+                    total,
+                });
+            }
+        }
+        Err(e) => {
+            return Ok(Outcome::Failed {
+                error: format!("打开分片文件失败: {e}"),
+                downloaded: segments.iter().map(|s| s.done).sum(),
+                total,
+            })
+        }
+    }
+
+    let next_meta = PartMeta {
+        version: 2,
+        url_hash: hash_url(&spec.url),
+        sha256: expected.map(|s| s.to_string()),
+        etag: sample.etag.clone(),
+        last_modified: sample.last_modified.clone(),
+        total: Some(total),
+        segments: Some(segments.clone()),
+    };
+    if let Err(e) = write_part_meta(&part_path, &next_meta).await {
+        return Ok(Outcome::Failed {
+            error: format!("写入断点元数据失败: {e}"),
+            downloaded: segments.iter().map(|s| s.done).sum(),
+            total,
+        });
+    }
+
+    log::info!(
+        "分片下载 {}：{} 个连接，源 {}（{}）",
+        spec.file,
+        segments.len(),
+        if sample.url == spec.url {
+            "官方"
+        } else {
+            "镜像"
+        },
+        if sample.url == spec.url {
+            "—".to_string()
+        } else {
+            crate::util::redact_url(&sample.url)
+        }
+    );
+
+    let done_slots: Arc<Vec<AtomicU64>> =
+        Arc::new(segments.iter().map(|s| AtomicU64::new(s.done)).collect());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let args = Arc::new(WorkerArgs {
+        client: http.download_client().clone(),
+        part_path: part_path.clone(),
+        primary: sample.url.clone(),
+        fallback: spec.url.clone(),
+        referer: spec.referer.as_deref().map(crate::util::redact_url),
+        cookie: http.cookies_for(&spec.url),
+        control: control.clone(),
+        done: done_slots.clone(),
+        total,
+    });
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        let a = args.clone();
+        let seg = seg.clone();
+        let mut stop = stop_rx.clone();
+        set.spawn(async move { run_segment(idx, seg, a, &mut stop).await });
+    }
+    drop(stop_rx);
+    drop(args);
+
+    let mut speed = 0f64;
+    let mut win_start = Instant::now();
+    let mut win_base = 0u64;
+    let mut last_emit = Instant::now();
+    let mut last_meta = Instant::now();
+    on_progress(Progress {
+        downloaded: sum_slots(&done_slots),
+        total,
+        speed: 0.0,
+    });
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = control.changed.notified() => {
+                if control.is_canceled() {
+                    let _ = stop_tx.send(true);
+                    while set.join_next().await.is_some() {}
+                    let downloaded = sum_slots(&done_slots);
+                    let mut m = next_meta.clone();
+                    m.segments = Some(snapshot_segments(&segments, &done_slots));
+                    let _ = write_part_meta(&part_path, &m).await;
+                    return Ok(Outcome::Canceled {
+                        paused: control.is_paused(),
+                        downloaded,
+                        total,
+                    });
+                }
+            }
+            joined = set.join_next() => {
+                let mut failure: Option<String> = None;
+                match joined {
+                    None => break,
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(e))) => failure = Some(e),
+                    Some(Err(e)) => failure = Some(format!("分片任务异常: {e}")),
+                }
+                if let Some(error) = failure {
+                    let _ = stop_tx.send(true);
+                    while set.join_next().await.is_some() {}
+                    let downloaded = sum_slots(&done_slots);
+                    let mut m = next_meta.clone();
+                    m.segments = Some(snapshot_segments(&segments, &done_slots));
+                    let _ = write_part_meta(&part_path, &m).await;
+                    return Ok(Outcome::Failed {
+                        error: format!(
+                            "{error}；已下载 {}，可点击「继续」断点续传",
+                            crate::util::fmt_bytes(downloaded)
+                        ),
+                        downloaded,
+                        total,
+                    });
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(140)) => {
+                let now = Instant::now();
+                let downloaded = sum_slots(&done_slots);
+                let window = now.duration_since(win_start);
+                if window >= Duration::from_millis(500) {
+                    speed = downloaded.saturating_sub(win_base) as f64 / window.as_secs_f64();
+                    win_start = now;
+                    win_base = downloaded;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(140) {
+                    last_emit = now;
+                    on_progress(Progress { downloaded, total, speed });
+                }
+                if last_meta.elapsed() >= Duration::from_secs(1) {
+                    last_meta = now;
+                    let mut m = next_meta.clone();
+                    m.segments = Some(snapshot_segments(&segments, &done_slots));
+                    let _ = write_part_meta(&part_path, &m).await;
+                }
+            }
+        }
+    }
+
+    let downloaded = sum_slots(&done_slots);
+    let complete = segments
+        .iter()
+        .enumerate()
+        .all(|(i, s)| done_slots[i].load(Ordering::Relaxed) >= s.end - s.start);
+    if !complete || downloaded != total {
+        let mut m = next_meta.clone();
+        m.segments = Some(snapshot_segments(&segments, &done_slots));
+        let _ = write_part_meta(&part_path, &m).await;
+        return Ok(Outcome::Failed {
+            error: "分片下载未全部完成；已保留断点，可点击「继续」".into(),
+            downloaded,
+            total,
+        });
+    }
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&part_path)
+        .await
+    {
+        Ok(f) => {
+            if let Err(e) = f.sync_all().await {
+                return Ok(Outcome::Failed {
+                    error: format!("写入磁盘失败: {e}"),
+                    downloaded,
+                    total,
+                });
+            }
+        }
+        Err(e) => {
+            return Ok(Outcome::Failed {
+                error: format!("打开下载文件失败: {e}"),
+                downloaded,
+                total,
+            })
+        }
+    }
+
+    let mut sha_ok = None;
+    let mut sha_actual = None;
+    if let Some(exp) = expected {
+        let p = part_path.clone();
+        let hashed = tokio::task::spawn_blocking(move || sha256_prefix(&p, total)).await;
+        match hashed {
+            Ok(Ok(h)) => {
+                let actual = hex::encode(h.finalize());
+                if !actual.eq_ignore_ascii_case(exp) {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    let _ = tokio::fs::remove_file(part_meta_path(&part_path)).await;
+                    return Ok(Outcome::Failed {
+                        error: "SHA-256 校验失败，文件已删除（可能被截断或篡改）".into(),
+                        downloaded,
+                        total,
+                    });
+                }
+                sha_ok = Some(true);
+                sha_actual = Some(actual);
+            }
+            Ok(Err(e)) => {
+                return Ok(Outcome::Failed {
+                    error: format!("SHA-256 校验失败：无法读取下载文件（{e}）"),
+                    downloaded,
+                    total,
+                })
+            }
+            Err(e) => {
+                return Ok(Outcome::Failed {
+                    error: format!("SHA-256 校验任务异常: {e}"),
+                    downloaded,
+                    total,
+                })
+            }
+        }
+    }
+
+    let published = match publish_no_replace(&part_path, &final_path).await {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(Outcome::Failed {
+                error: format!("发布下载文件失败: {e}"),
+                downloaded,
+                total,
+            })
+        }
+    };
+    let _ = tokio::fs::remove_file(part_meta_path(&part_path)).await;
+    log::info!(
+        "分片下载完成 {}（{}），SHA-256 {}",
+        spec.file,
+        crate::util::fmt_bytes(downloaded),
+        match sha_ok {
+            Some(true) => "通过",
+            Some(false) => "不匹配",
+            None => "未提供",
+        }
+    );
+    Ok(Outcome::Done {
+        path: published.to_string_lossy().to_string(),
+        size: downloaded,
+        sha_ok,
+        sha_actual,
+    })
+}
+
 fn canceled_outcome(control: &DownloadControl, downloaded: u64, total: u64) -> Outcome {
     Outcome::Canceled {
         paused: control.is_paused(),
@@ -763,6 +1733,9 @@ struct PartMeta {
     etag: Option<String>,
     last_modified: Option<String>,
     total: Option<u64>,
+    /// v2 起：分片下载每片的进度（v1 单流断点没有这个字段）。
+    #[serde(default)]
+    segments: Option<Vec<SegmentState>>,
 }
 
 fn part_meta_path(part_path: &Path) -> PathBuf {
@@ -921,14 +1894,32 @@ async fn open_part(
         .await?;
     let len = file.metadata().await?.len();
     let meta = read_part_meta(part_path).await;
-    let valid = meta.as_ref().is_some_and(|m| {
-        m.version == 1
-            && m.url_hash == hash_url(url)
-            && m.sha256.as_deref() == sha256
-            && m.total.is_none_or(|total| len <= total)
+    let valid = meta.as_ref().is_some_and(|m| match m.version {
+        1 => {
+            m.url_hash == hash_url(url)
+                && m.sha256.as_deref() == sha256
+                && m.total.is_none_or(|total| len <= total)
+        }
+        2 => {
+            m.url_hash == hash_url(url)
+                && m.sha256.as_deref() == sha256
+                && m.total.is_some_and(|total| {
+                    len <= total
+                        && m.segments
+                            .as_deref()
+                            .is_some_and(|segs| segments_valid(segs, total))
+                })
+        }
+        _ => false,
     });
     if valid {
-        return Ok((file, len, meta));
+        // v2（分片）的进度在 segments 里，不走单流的前缀续传语义。
+        let resume = if meta.as_ref().is_some_and(|m| m.version >= 2) {
+            0
+        } else {
+            len
+        };
+        return Ok((file, resume, meta));
     }
 
     // No trustworthy identity for this partial: restart rather than append
@@ -1087,6 +2078,7 @@ mod tests {
             url: url.to_string(),
             dir: dir.to_path_buf(),
             sha256: None,
+            size: None,
             referer: None,
         }
     }
@@ -1290,6 +2282,7 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 total: Some(20),
+                segments: None,
             },
         )
         .await
@@ -1336,12 +2329,16 @@ mod tests {
                 etag: None,
                 last_modified: None,
                 total: Some(100),
+                segments: None,
             },
         )
         .await
         .unwrap();
         let sidecar = std::fs::read_to_string(part_meta_path(&first.part_path)).unwrap();
-        assert!(!sidecar.contains("example.test"), "断点元数据不应保存原始签名 URL");
+        assert!(
+            !sidecar.contains("example.test"),
+            "断点元数据不应保存原始签名 URL"
+        );
         drop(first);
 
         let second = claim_target(&dir, "big.bin", "https://example.test/b.zip", None)
@@ -1414,5 +2411,493 @@ mod tests {
 
         drop(first);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    // ---- 分片并发 / 下载源测速 ----
+
+    #[test]
+    fn candidates_only_mirror_github_release_assets() {
+        let gh = "https://github.com/o/r/releases/download/v1/app.zip";
+        assert!(is_github_release(gh));
+        assert!(!is_github_release("https://github.com/o/r"));
+        assert!(!is_github_release(
+            "https://example.com/o/r/releases/download/v1/app.zip"
+        ));
+        let all = source_candidates(gh, true);
+        assert_eq!(all[0], gh);
+        assert_eq!(all.len(), 1 + MIRROR_PREFIXES.len());
+        assert_eq!(all[1], format!("https://gh-proxy.org/{gh}"));
+        // 关闭镜像（或没有 SHA-256 可校验）时只留官方源。
+        assert_eq!(source_candidates(gh, false), vec![gh.to_string()]);
+        let other = "https://d.example.com/app.zip";
+        assert_eq!(source_candidates(other, true), vec![other.to_string()]);
+    }
+
+    #[test]
+    fn plans_segments_cover_the_whole_file() {
+        let total = 10 * 1024 * 1024 + 3;
+        let segs = plan_segments(total, 4);
+        assert_eq!(segs.len(), 4);
+        assert!(segments_valid(&segs, total));
+        assert_eq!(segs[0].start, 0);
+        assert_eq!(segs[3].end, total);
+        assert!(segs.iter().all(|s| s.done == 0));
+        // 分片不重叠、不留缝
+        for pair in segs.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        assert!(!segments_valid(&segs, total - 1));
+        assert!(plan_segments(3, 4).len() <= 4);
+        assert_eq!(parallel_conns(4 << 20), 4);
+        assert_eq!(parallel_conns(20 << 20), 6);
+        assert_eq!(parallel_conns(100 << 20), 8);
+    }
+
+    fn sample(url: &str, bytes: u64, ms: u64, total: u64, digest: u8) -> ProbeSample {
+        ProbeSample {
+            url: url.to_string(),
+            bytes,
+            elapsed: Duration::from_millis(ms),
+            total,
+            etag: None,
+            last_modified: None,
+            digest: [digest; 32],
+        }
+    }
+
+    #[test]
+    fn picks_fastest_valid_source_and_prefers_official_on_ties() {
+        let official = "https://github.com/o/r/releases/download/v1/app.zip";
+        let mirror = format!("https://gh-proxy.org/{official}");
+        let slow_mirror = format!("https://gh-proxy.com/{official}");
+        let total = 10_000_000;
+
+        // 镜像明显更快 → 选镜像
+        let got = choose_sample(
+            vec![
+                sample(official, 100_000, 1000, total, 1),
+                sample(&mirror, 300_000, 1000, total, 1),
+                sample(&slow_mirror, 50_000, 1000, total, 1),
+            ],
+            official,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.url, mirror);
+
+        // 官方与最快镜像差距在 10% 以内 → 用官方
+        let got = choose_sample(
+            vec![
+                sample(official, 100_000, 1000, total, 1),
+                sample(&mirror, 105_000, 1000, total, 1),
+            ],
+            official,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.url, official);
+
+        // 镜像开头内容与官方不同（摘要不一致）→ 不采用
+        let got = choose_sample(
+            vec![
+                sample(official, 100_000, 1000, total, 1),
+                sample(&mirror, 300_000, 1000, total, 2),
+            ],
+            official,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.url, official);
+
+        // 文件大小不一致 → 不采用
+        let got = choose_sample(
+            vec![
+                sample(official, 100_000, 1000, total, 1),
+                sample(&mirror, 300_000, 1000, total + 1, 1),
+            ],
+            official,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.url, official);
+
+        // 官方连不上（无样本）：带摘要的下载可以直接用镜像
+        let got = choose_sample(
+            vec![sample(&mirror, 300_000, 1000, total, 1)],
+            official,
+            None,
+        )
+        .unwrap();
+        assert_eq!(got.url, mirror);
+        // 但和预期的总大小对不上就不行（续传时不能换文件）
+        assert!(choose_sample(
+            vec![sample(&mirror, 300_000, 1000, total, 1)],
+            official,
+            Some(total + 1)
+        )
+        .is_none());
+    }
+
+    /// 多连接 + Range 的本地服务：每个连接一个线程，按 `Range: bytes=a-b` 回 206。
+    fn spawn_parallel_server(
+        body: Vec<u8>,
+        log: Arc<Mutex<Vec<(u64, u64)>>>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let body = body.clone();
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let range = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|v| {
+                            let (a, b) = v.split_once('-')?;
+                            Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+                        });
+                    let (start, end) = match range {
+                        Some((a, b)) => (
+                            a as usize,
+                            b.min(body.len().saturating_sub(1) as u64) as usize,
+                        ),
+                        None => (0, body.len().saturating_sub(1)),
+                    };
+                    if start > end || start >= body.len() {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    log.lock().unwrap().push((start as u64, end as u64));
+                    let slice = &body[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        start,
+                        end,
+                        body.len(),
+                        slice.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(slice);
+                    let _ = s.flush();
+                });
+            }
+        });
+        (format!("http://{addr}/big.bin"), handle)
+    }
+
+    /// 发一点数据后挂住连接，等测试放行才关；用来在分片下载中途暂停。
+    fn spawn_gated_server(
+        body: Vec<u8>,
+        release: Arc<AtomicBool>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let body = body.clone();
+                let release = release.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let range = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split('=').nth(1))
+                        .and_then(|v| {
+                            let (a, b) = v.split_once('-')?;
+                            Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+                        });
+                    let (start, end) = match range {
+                        Some((a, b)) => (
+                            a as usize,
+                            b.min(body.len().saturating_sub(1) as u64) as usize,
+                        ),
+                        None => (0, body.len().saturating_sub(1)),
+                    };
+                    if start > end || start >= body.len() {
+                        return;
+                    }
+                    let slice = &body[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        start, end, body.len(), slice.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    // 测速探测必须完整返回，否则根本不会进入分片下载。
+                    if slice.len() <= PROBE_BYTES as usize {
+                        let _ = s.write_all(slice);
+                        let _ = s.flush();
+                        return;
+                    }
+                    // 下载请求先给 300 KiB（跨过 256 KiB 落盘批次，进度可见），再挂住。
+                    let first = slice.len().min(300 * 1024);
+                    let _ = s.write_all(&slice[..first]);
+                    let _ = s.flush();
+                    while !release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/big.bin"), handle)
+    }
+
+    #[tokio::test]
+    async fn parallel_download_uses_ranges_and_matches_digest() {
+        let total = 5_000_000usize;
+        let body: Vec<u8> = (0..total as u32).map(|i| (i % 251) as u8).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (url, _h) = spawn_parallel_server(body.clone(), log.clone());
+        let dir = tmpdir("parallel");
+        let http = Http::new("", None).unwrap();
+        let mut spec = spec_for(&url, &dir);
+        spec.sha256 = Some(hex::encode(Sha256::digest(&body)));
+        spec.size = Some(total as u64);
+
+        let outcome = run(&http, &spec, Arc::new(DownloadControl::default()), |_p| {}).await;
+        let path = match outcome {
+            Outcome::Done {
+                path, size, sha_ok, ..
+            } => {
+                assert_eq!(size, total as u64);
+                assert_eq!(sha_ok, Some(true));
+                path
+            }
+            other => panic!("分片下载应成功，实际 {other:?}"),
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let ranges = log.lock().unwrap().clone();
+        for seg in plan_segments(total as u64, parallel_conns(total as u64)) {
+            assert!(
+                ranges.contains(&(seg.start, seg.end - 1)),
+                "缺少分片 {}-{} 的 Range 请求: {ranges:?}",
+                seg.start,
+                seg.end - 1
+            );
+        }
+        assert!(!dir.join("big.bin.part").exists());
+        assert!(!part_meta_path(&dir.join("big.bin.part")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_resume_only_fetches_unfinished_parts() {
+        let total = 4u64 * 1024 * 1024;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (url, _h) = spawn_parallel_server(body.clone(), log.clone());
+        let dir = tmpdir("parallel-resume");
+        let http = Http::new("", None).unwrap();
+
+        let segs = plan_segments(total, 4);
+        let mut done = vec![0u64; segs.len()];
+        done[0] = segs[0].end - segs[0].start; // 第一片已完成
+        done[1] = 300_000; // 第二片做了一半
+        let mut part = vec![0u8; total as usize];
+        for (i, seg) in segs.iter().enumerate() {
+            let s = seg.start as usize;
+            let e = (seg.start + done[i]) as usize;
+            part[s..e].copy_from_slice(&body[s..e]);
+        }
+        let part_path = dir.join("big.bin.part");
+        std::fs::write(&part_path, &part).unwrap();
+        let expected = hex::encode(Sha256::digest(&body));
+        let stored: Vec<SegmentState> = segs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SegmentState {
+                start: s.start,
+                end: s.end,
+                done: done[i],
+            })
+            .collect();
+        write_part_meta(
+            &part_path,
+            &PartMeta {
+                version: 2,
+                url_hash: hash_url(&url),
+                sha256: Some(expected.clone()),
+                etag: None,
+                last_modified: None,
+                total: Some(total),
+                segments: Some(stored),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut spec = spec_for(&url, &dir);
+        spec.sha256 = Some(expected);
+        spec.size = Some(total);
+        let outcome = run(&http, &spec, Arc::new(DownloadControl::default()), |_p| {}).await;
+        match outcome {
+            Outcome::Done {
+                path, sha_ok, size, ..
+            } => {
+                assert_eq!(size, total);
+                assert_eq!(sha_ok, Some(true));
+                assert_eq!(std::fs::read(&path).unwrap(), body);
+            }
+            other => panic!("分片续传应成功，实际 {other:?}"),
+        }
+        // 去掉开头那次 128 KiB 测速探测，只看真正的分片请求。
+        let starts: Vec<u64> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, e)| !(*s == 0 && *e + 1 == PROBE_BYTES))
+            .map(|(s, _)| *s)
+            .collect();
+        // 已完成的第一片与第二片已完成的前缀都不应重新请求。
+        assert!(!starts.contains(&0), "不应从 0 重新下载: {starts:?}");
+        assert!(starts.contains(&(segs[1].start + 300_000)), "{starts:?}");
+        assert!(starts.contains(&segs[2].start), "{starts:?}");
+        assert!(starts.contains(&segs[3].start), "{starts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_pause_keeps_partial_segments_for_resume() {
+        let total = 4u64 * 1024 * 1024;
+        let body: Vec<u8> = (0..total).map(|i| (i % 241) as u8).collect();
+        let release = Arc::new(AtomicBool::new(false));
+        let (url, _h) = spawn_gated_server(body.clone(), release.clone());
+        let dir = tmpdir("parallel-pause");
+        let http = Arc::new(Http::new("", None).unwrap());
+        let mut spec = spec_for(&url, &dir);
+        spec.sha256 = Some(hex::encode(Sha256::digest(&body)));
+        spec.size = Some(total);
+        let control = Arc::new(DownloadControl::default());
+        let task_control = control.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let mut task = tokio::spawn(async move {
+            let http = http.clone();
+            run(&http, &spec, task_control, move |p| {
+                let _ = tx.send(p.downloaded);
+            })
+            .await
+        });
+        let saw_progress = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(done) = rx.recv().await {
+                if done > 0 {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_progress, "暂停前应观测到分片进度");
+        // 给几个分片一点时间都拿到首批数据（网关每次给 16 KiB 就挂住）。
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        control.pause_now();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .expect("暂停应立即唤醒分片 worker")
+            .unwrap();
+        release.store(true, Ordering::Relaxed);
+
+        let paused = match outcome {
+            Outcome::Canceled {
+                paused,
+                downloaded,
+                total: t,
+            } => {
+                assert!(paused);
+                assert!(downloaded > 0 && downloaded < t, "downloaded={downloaded}");
+                downloaded
+            }
+            other => panic!("应当暂停，实际 {other:?}"),
+        };
+        let meta = read_part_meta(&dir.join("big.bin.part"))
+            .await
+            .expect("应留下分片断点元数据");
+        assert_eq!(meta.version, 2);
+        let segs = meta.segments.expect("v2 元数据应含 segments");
+        assert!(segments_valid(&segs, total));
+        let sum: u64 = segs.iter().map(|s| s.done).sum();
+        assert_eq!(sum, paused, "断点记录的进度应与返回的已下载字节一致");
+        assert!(meta.total == Some(total));
+        assert_eq!(
+            std::fs::metadata(dir.join("big.bin.part")).unwrap().len(),
+            total
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// 镜像（primary）返回 503 时，同一个分片应立刻切到官方地址把它下完。
+    #[tokio::test]
+    async fn segment_switches_to_official_when_mirror_fails() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 239) as u8).collect();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (official_url, _h) = spawn_parallel_server(body.clone(), log.clone());
+        let (mirror_url, _bad) = spawn_raw_response(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let dir = tmpdir("segment-fallback");
+        let part_path = dir.join("big.bin.part");
+        std::fs::write(&part_path, vec![0u8; body.len()]).unwrap();
+        let args = Arc::new(WorkerArgs {
+            client: Http::new("", None).unwrap().download_client().clone(),
+            part_path: part_path.clone(),
+            primary: mirror_url,
+            fallback: official_url,
+            referer: None,
+            cookie: None,
+            control: Arc::new(DownloadControl::default()),
+            done: Arc::new(vec![AtomicU64::new(0)]),
+            total: body.len() as u64,
+        });
+        let (_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let seg = SegmentState {
+            start: 0,
+            end: body.len() as u64,
+            done: 0,
+        };
+        run_segment(0, seg, args.clone(), &mut stop_rx)
+            .await
+            .expect("镜像失败后应切到官方把分片下完");
+        assert_eq!(args.done[0].load(Ordering::Relaxed), body.len() as u64);
+        assert_eq!(std::fs::read(&part_path).unwrap(), body);
+        assert!(
+            !log.lock().unwrap().is_empty(),
+            "应真的向官方发出了 Range 请求"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_single_stream_when_range_is_ignored() {
+        let body: Vec<u8> = (0..120_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, _h) = spawn_server(body.clone(), None, false);
+        let dir = tmpdir("no-range-big");
+        let http = Http::new("", None).unwrap();
+        let mut spec = spec_for(&url, &dir);
+        // 元数据声称是大文件，于是会先探测；但服务端忽略 Range → 退回单流。
+        spec.size = Some(8 * 1024 * 1024);
+        let outcome = run(&http, &spec, Arc::new(DownloadControl::default()), |_p| {}).await;
+        match outcome {
+            Outcome::Done { path, size, .. } => {
+                assert_eq!(size, body.len() as u64);
+                assert_eq!(std::fs::read(&path).unwrap(), body);
+            }
+            other => panic!("应退回单流下载成功，实际 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

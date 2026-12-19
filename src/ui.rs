@@ -1097,6 +1097,7 @@ impl App {
                 url: String::new(),
                 dir: std::path::PathBuf::new(),
                 sha256: None,
+                size: None,
                 referer: None,
             };
             let total = 48_000_000u64 + i as u64 * 12_000_000;
@@ -1489,6 +1490,7 @@ impl App {
             url: asset.url.clone(),
             dir,
             sha256: asset.sha256.clone(),
+            size: asset.size,
             referer: Some(page),
         };
         if self
