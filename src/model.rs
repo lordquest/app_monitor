@@ -289,6 +289,18 @@ pub struct Config {
     /// 每次都跟着系统走。
     #[serde(default = "default_lang")]
     pub lang: String,
+    /// 外观主题：`light` / `dark`，空串 = 跟随系统。
+    ///
+    /// 与 `lang` 同一个约定：空串表示「没选过」，每次启动按系统外观现算、不写回
+    /// 文件；用户显式选了浅色或深色才把值存下来。旧配置没有这个字段，反序列化
+    /// 时走默认值，也就是老用户升级后默认跟随系统。
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    // 空串 = 跟随系统。
+    String::new()
 }
 
 fn default_ui_scale() -> f32 {
@@ -318,6 +330,7 @@ impl Default for Config {
             prefer_current_os: true,
             ui_scale: default_ui_scale(),
             lang: default_lang(),
+            theme: default_theme(),
         }
     }
 }

@@ -14,6 +14,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
     Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString, Size,
@@ -22,7 +23,15 @@ use gpui::{
 use gpui::{IntoElement, ParentElement, Styled};
 
 /// 选区高亮色：主色的 20% 透明，压在浅底上不刺眼，也不至于把字糊住。
-const SELECTION: u32 = 0x2563EB40;
+///
+/// 主题（浅 / 深）有自己的取值，由 `theme::apply` 在切换时写进来；这里不直接
+/// 依赖 `theme` 模块的调色板，只留一个可覆盖的进程级变量。
+static SELECTION: AtomicU32 = AtomicU32::new(0x2563EB40);
+
+/// 见 [`SELECTION`]。
+pub fn set_selection(v: u32) {
+    SELECTION.store(v, Ordering::Relaxed);
+}
 
 /// 排好版的文本。每帧渲染时重建 —— `shape_text` 内部按 (字体, 字号, 宽度) 缓存，
 /// 重建的代价只有一次哈希查找。
@@ -186,7 +195,7 @@ pub fn paint(
                 move |bounds, _, window, cx| {
                     if let Some(sel) = sel {
                         for quad in for_paint.highlights(sel, bounds.origin) {
-                            window.paint_quad(fill(quad, rgba(SELECTION)));
+                            window.paint_quad(fill(quad, rgba(SELECTION.load(Ordering::Relaxed))));
                         }
                     }
                     let mut top = bounds.origin;

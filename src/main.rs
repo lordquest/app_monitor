@@ -10,6 +10,7 @@ mod parse;
 mod provider;
 mod select_text;
 mod store;
+mod theme;
 mod ui;
 mod util;
 

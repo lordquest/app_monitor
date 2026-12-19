@@ -47,6 +47,12 @@ log = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.188"
 
+# 仅为 Windows 标题栏配色：GPUI 的 `Window` 只通过这个 trait 交出 HWND，拿到后
+# 自己调 `DwmSetWindowAttribute` 把标题栏同步成应用主题（系统浅、应用深的场合）。
+# 版本与 gpui 自己依赖的一致（Cargo.lock 里已有），不额外链东西。
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
 # 把 assets/app.ico 编进 exe 资源段（build.rs）。
 # GPUI 的 Windows 后端按资源 ID 1 取主图标，没有它 exe 就只有系统默认空白图标。
 [target.'cfg(windows)'.build-dependencies]

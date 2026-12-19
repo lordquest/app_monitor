@@ -33,6 +33,7 @@ use crate::i18n::{self, t};
 use crate::tf;
 use crate::model::{Asset, AssetKind, Config, DownloadRecord, Release, Track};
 use crate::store::Store;
+use crate::theme as pal;
 use crate::util;
 
 // ---------------------------------------------------------------------------
@@ -217,26 +218,26 @@ fn aggregate(tasks: &[&DlTask]) -> (f32, u32) {
     };
     // 有一条在跑就是「进行中」的主色；全暂停给橙色；只剩排队则是灰的。
     let color = if tasks.iter().any(|t| t.status == TaskStatus::Running) {
-        ACCENT
+        pal::accent()
     } else if tasks
         .iter()
         .any(|t| matches!(t.status, TaskStatus::Pausing | TaskStatus::Paused))
     {
-        ORANGE
+        pal::orange()
     } else {
-        MUTED
+        pal::muted()
     };
     (frac, color)
 }
 
 fn status_color(s: TaskStatus) -> u32 {
     match s {
-        TaskStatus::Running => ACCENT,
-        TaskStatus::Done => GREEN,
-        TaskStatus::Failed => RED,
-        TaskStatus::Pausing | TaskStatus::Paused => ORANGE,
-        TaskStatus::Canceled => FAINT,
-        TaskStatus::Queued => MUTED,
+        TaskStatus::Running => pal::accent(),
+        TaskStatus::Done => pal::green(),
+        TaskStatus::Failed => pal::red(),
+        TaskStatus::Pausing | TaskStatus::Paused => pal::orange(),
+        TaskStatus::Canceled => pal::faint(),
+        TaskStatus::Queued => pal::muted(),
     }
 }
 
@@ -306,25 +307,9 @@ fn count_text(
 }
 
 // ---------------------------------------------------------------------------
-// 调色板：沿用 v0.1 的配色（浅灰底 + 白卡片 + 蓝色强调），老用户不会觉得换了软件。
+// 调色板：颜色都在 `theme` 模块里（浅色保存 v0.1 的配色，深色是同一组槽位的深色值）。
+// 这里统一用 `pal::xxx()` 现取，切主题时下一次绘制就整体换色，散落的内联色值也不再有。
 // ---------------------------------------------------------------------------
-
-const BG: u32 = 0xF4F6F9;
-const CARD: u32 = 0xFFFFFF;
-const SIDEBAR: u32 = 0xFAFBFD;
-const BORDER: u32 = 0xE2E6ED;
-const TEXT: u32 = 0x1B2027;
-const MUTED: u32 = 0x6B7485;
-const FAINT: u32 = 0x9AA3B2;
-const ACCENT: u32 = 0x2563EB;
-const ACCENT_SOFT: u32 = 0xE8F0FE;
-const GREEN: u32 = 0x15803D;
-const GREEN_SOFT: u32 = 0xE7F6EC;
-const ORANGE: u32 = 0xB45309;
-const ORANGE_SOFT: u32 = 0xFDF1E3;
-const RED: u32 = 0xB91C1C;
-const RED_SOFT: u32 = 0xFDECEC;
-const HOVER: u32 = 0xEEF1F6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -912,6 +897,14 @@ pub struct App {
     /// 闪烁的相位起点。打字、移动光标、换焦点都把它拨到「现在」——
     /// 否则刚敲完一个字光标可能恰好处在暗的那半秒里，看着像丢了。
     caret_epoch: Instant,
+    /// `AM_THEME` 环境变量覆盖（排障 / 截图用，不进配置）。
+    theme_env: Option<String>,
+    /// 窗口外观变化的订阅。GPUI 在系统切换深浅色时回调它，我们借机重绘；
+    /// 必须一直持有 —— 掉了就等于退订（`Subscription` 在 Drop 时取消）。
+    appearance_sub: Option<gpui::Subscription>,
+    /// 上次同步给原生标题栏的深色状态。Windows 的标题栏是系统画的不归 GPUI 管，
+    /// 得自己按应用主题调 DWM，而不是跟着系统走。
+    titlebar_dark: Option<bool>,
 }
 
 impl App {
@@ -930,6 +923,15 @@ impl App {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(store.config.ui_scale),
         );
+        // 主题同样要在第一次绘制前定下来。`AM_THEME=light|dark|auto` 只覆盖本次
+        // 会话，不落盘（排障与截图用，和 AM_LANG / AM_UI_SCALE 一个路数）。
+        let theme_env = std::env::var("AM_THEME")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        pal::apply(pal::resolve(
+            theme_env.as_deref().unwrap_or(&store.config.theme),
+            system_is_dark(cx.window_appearance()),
+        ));
         if store.seeded {
             crate::store::write_tracks(&store.tracks);
         }
@@ -1008,6 +1010,9 @@ impl App {
             done_pop_hide_at: None,
             caret_on: true,
             caret_epoch: Instant::now(),
+            theme_env,
+            appearance_sub: None,
+            titlebar_dark: None,
             queue_show: false,
             dl_pop: None,
             lang_menu: None,
@@ -1662,7 +1667,7 @@ impl App {
             sp(13.),
             sp(20.),
             ui_font(),
-            rgb(TEXT).into(),
+            rgb(pal::text()).into(),
             window,
         );
         let local = point(pos.x - bounds.origin.x - pad, pos.y - bounds.origin.y - pad);
@@ -2145,7 +2150,7 @@ impl App {
             font_size,
             font_size * 1.45,
             ui_font(),
-            rgb(TEXT).into(),
+            rgb(pal::text()).into(),
             window,
         );
         let sel = self
@@ -2478,11 +2483,11 @@ impl App {
                     .w(px(w))
                     .py(px(6. * scale()))
                     .rounded_md()
-                    .bg(rgb(CARD))
+                    .bg(rgb(pal::card()))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal::border()))
                     .children(items.into_iter().enumerate().map(|(i, (act, label, enabled))| {
-                        let color = if enabled { TEXT } else { FAINT };
+                        let color = if enabled { pal::text() } else { pal::faint() };
                         div()
                             .id(SharedString::from(format!("ctx-item-{i}")))
                             .px_3()
@@ -2495,7 +2500,7 @@ impl App {
                                 // 若这一下先漏给正文，选区会被改成空选区，等 on_click
                                 // 再复制就只剩「没有选中文字」了。系统菜单同样按下即选。
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .hover(|s| s.bg(rgb(pal::hover())))
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -2577,11 +2582,11 @@ impl App {
                     .w(px(w))
                     .py(px(6. * scale()))
                     .rounded_md()
-                    .bg(rgb(CARD))
+                    .bg(rgb(pal::card()))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal::border()))
                     .children(items.into_iter().enumerate().map(|(i, (act, label, enabled))| {
-                        let color = if enabled { TEXT } else { FAINT };
+                        let color = if enabled { pal::text() } else { pal::faint() };
                         div()
                             .id(SharedString::from(format!("field-ctx-item-{i}")))
                             .px_3()
@@ -2591,7 +2596,7 @@ impl App {
                             .whitespace_nowrap()
                             .when(enabled, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .hover(|s| s.bg(rgb(pal::hover())))
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -2621,13 +2626,13 @@ impl App {
         let id = track.id.clone();
         let url = track.url.clone();
         let items: [(RowAct, &'static str, u32); 3] = [
-            (RowAct::Refresh, t("重新检查", "Refresh"), TEXT),
-            (RowAct::CopyUrl, t("复制地址", "Copy URL"), TEXT),
+            (RowAct::Refresh, t("重新检查", "Refresh"), pal::text()),
+            (RowAct::CopyUrl, t("复制地址", "Copy URL"), pal::text()),
             // 括号里那句是给「删除」兜底的：它删的是追踪项，不是磁盘上的文件。
             (
                 RowAct::Delete,
                 t("从列表删除（不动文件）", "Remove (files untouched)"),
-                RED,
+                pal::red(),
             ),
         ];
         let w = 196. * scale();
@@ -2678,9 +2683,9 @@ impl App {
                     .w(px(w))
                     .py(px(6. * scale()))
                     .rounded_md()
-                    .bg(rgb(CARD))
+                    .bg(rgb(pal::card()))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal::border()))
                     .children(items.into_iter().enumerate().map(|(i, (act, label, color))| {
                         let id2 = id.clone();
                         let url2 = url.clone();
@@ -2692,7 +2697,7 @@ impl App {
                             .text_color(rgb(color))
                             .whitespace_nowrap()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)))
+                            .hover(|s| s.bg(rgb(pal::hover())))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -2743,9 +2748,9 @@ impl App {
             .px_3()
             .py_2()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .flex()
@@ -2756,7 +2761,7 @@ impl App {
                         div()
                             .text_size(sp(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .text_ellipsis()
                             .child(app),
                     )
@@ -2767,7 +2772,7 @@ impl App {
                         d.child(
                             div()
                                 .text_size(sp(11.5))
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(pal::accent()))
                                 .child(tf!("{} 个文件", "{} files", n)),
                         )
                     }),
@@ -2801,7 +2806,7 @@ impl App {
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .text_ellipsis()
                             .child(task.spec.file.clone()),
                     )
@@ -2814,7 +2819,7 @@ impl App {
                             .child(
                                 div()
                                     .text_size(sp(11.5))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(pal::muted()))
                                     .text_ellipsis()
                                     .min_w_0()
                                     .child(size),
@@ -2833,7 +2838,7 @@ impl App {
                             .h(px(3.))
                             .w_full()
                             .rounded_full()
-                            .bg(rgb(0xDDE3EE))
+                            .bg(rgb(pal::track()))
                             .child(
                                 div()
                                     .h_full()
@@ -2869,6 +2874,26 @@ impl App {
         cx.notify();
     }
 
+    /// 切主题。与语言同一个规矩：选中即生效并落盘，没有「取消」这种半程状态；
+    /// 空串 = 跟随系统（不写死检测结果，下次启动重新看系统外观）。
+    fn set_theme(&mut self, stored: &str, cx: &mut Context<Self>) {
+        if self.cfg.theme != stored {
+            self.cfg.theme = stored.to_string();
+            crate::store::write_config(&self.cfg);
+        }
+        self.sync_theme(cx);
+        cx.notify();
+    }
+
+    /// 按当前配置（或 `AM_THEME` 覆盖）与系统外观，把主题写进全局调色板。
+    ///
+    /// 事件回调里拿不到 `Window`，系统外观只能走 `App::window_appearance()`；
+    /// 绘制阶段 `render` 直接用 `window.appearance()`，不走这里。
+    fn sync_theme(&mut self, cx: &mut Context<Self>) {
+        let mode = self.theme_env.as_deref().unwrap_or(&self.cfg.theme);
+        pal::apply(pal::resolve(mode, system_is_dark(cx.window_appearance())));
+    }
+
     /// 调整界面缩放。0.1 的浮点累加会留下 1.2000000000000002 这种尾巴，
     /// 所以每步都四舍五入回一位小数，免得设置里显示成 120.0000001%。
     fn nudge_scale(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -2899,9 +2924,9 @@ impl App {
             .gap_3()
             .px_5()
             .py_3()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .flex()
@@ -2911,34 +2936,34 @@ impl App {
                         div()
                             .text_size(sp(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child("App Monitor"),
                     )
                     .child(
                         div()
                             .text_size(sp(12.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal::muted()))
                             .child(t("跨平台软件追踪下载器", "Cross-platform release tracker")),
                     ),
             )
             .child(badge(
                 count_text(total, " 个追踪项", " item", " items", " 件", "개"),
-                MUTED,
-                0xF2F4F8,
+                pal::muted(),
+                pal::chip(),
             ))
             .when(updates > 0, |d| {
                 d.child(badge(
                     count_text(updates, " 项有更新", " update", " updates", " 件の更新", "개 업데이트"),
-                    ORANGE,
-                    ORANGE_SOFT,
+                    pal::orange(),
+                    pal::orange_soft(),
                 ))
                 // 徽章旁边直接给出口：一次清掉全部提醒，不必挨个点进条目。
                 .child(
                     chip(
                         "mark-all-read",
                         t("全部标为已读", "Mark all read"),
-                        ORANGE,
-                        ORANGE_SOFT,
+                        pal::orange(),
+                        pal::orange_soft(),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         let n = this.mark_all_read(cx);
@@ -2962,7 +2987,7 @@ impl App {
                 d.child(
                     div()
                         .text_size(sp(12.5))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(pal::accent()))
                         .child(tf!(
                             "检查中 {}…",
                             "Checking {}…",
@@ -2983,8 +3008,8 @@ impl App {
                         } else {
                             t("下载队列", "Downloads").to_string()
                         },
-                        if open { ACCENT } else { TEXT },
-                        if open { ACCENT_SOFT } else { 0xF2F4F8 },
+                        if open { pal::accent() } else { pal::text() },
+                        if open { pal::accent_soft() } else { pal::chip() },
                     )
                     // 和旁边的「检查全部更新」同一尺寸：这排按钮里突然冒出一颗
                     // 小一号的胶囊，看上去像是「次要到不用点」。
@@ -2998,16 +3023,16 @@ impl App {
                 )
             })
             .child(
-                btn("btn-check", t("检查全部更新", "Check all"), ACCENT, 0xFFFFFF)
+                btn("btn-check", t("检查全部更新", "Check all"), pal::accent_bg(), pal::on_accent())
                     .on_click(cx.listener(|this, _, _, cx| this.resolve_all(cx))),
             )
-            .child(btn("btn-hist", t("下载历史", "History"), 0xF2F4F8, TEXT).on_click(
+            .child(btn("btn-hist", t("下载历史", "History"), pal::chip(), pal::text()).on_click(
                 cx.listener(|this, _, _, cx| this.open_dialog(Dialog::History, cx)),
             ))
-            .child(btn("btn-settings", t("设置", "Settings"), 0xF2F4F8, TEXT).on_click(
+            .child(btn("btn-settings", t("设置", "Settings"), pal::chip(), pal::text()).on_click(
                 cx.listener(|this, _, _, cx| this.open_dialog(Dialog::Settings, cx)),
             ))
-            .child(btn("btn-add", t("+ 添加追踪", "+ Add"), ACCENT, 0xFFFFFF).on_click(
+            .child(btn("btn-add", t("+ 添加追踪", "+ Add"), pal::accent_bg(), pal::on_accent()).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.open_dialog(Dialog::Add, cx);
                     // 打开就把焦点给输入框，粘贴不用先点一下。
@@ -3033,6 +3058,46 @@ impl App {
     ///
     /// `geom` 是这颗按钮绘制时的矩形，由外面的容器用 `on_children_prepainted`
     /// 回填 —— GPUI 的点击回调里拿不到元素自己的位置，菜单要贴边画只能这样。
+    /// 主题三选一：浅色 / 深色 / 跟随系统。
+    fn theme_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur = self.cfg.theme.trim().to_ascii_lowercase();
+        // (按钮 id, 写进配置的值, 显示文字)。空串就是「跟随系统」。
+        let opts: [(&'static str, &'static str, &'static str); 3] = [
+            ("btn-theme-light", "light", t("浅色", "Light")),
+            ("btn-theme-dark", "dark", t("深色", "Dark")),
+            ("btn-theme-system", "", t("跟随系统", "System")),
+        ];
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(rgb(pal::chip()))
+            .children(opts.map(|(id, stored, label)| {
+                let active = cur == stored;
+                div()
+                    .id(id)
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .text_size(sp(12.5))
+                    // 选中=实心强调底 + 白字；未选用次要文字色，悬停给一层 hover 底。
+                    .when(active, |d| {
+                        d.bg(rgb(pal::accent_bg()))
+                            .text_color(rgb(pal::on_accent()))
+                    })
+                    .when(!active, |d| {
+                        d.text_color(rgb(pal::muted()))
+                            .hover(|s| s.bg(rgb(pal::hover())))
+                    })
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_theme(stored, cx)))
+            }))
+    }
+
     fn lang_picker(
         &self,
         id: &'static str,
@@ -3064,16 +3129,16 @@ impl App {
                     .px_3()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(if open { ACCENT_SOFT } else { 0xF2F4F8 }))
+                    .bg(rgb(if open { pal::accent_soft() } else { pal::chip() }))
                     .text_size(sp(13.))
-                    .text_color(rgb(if open { ACCENT } else { TEXT }))
+                    .text_color(rgb(if open { pal::accent() } else { pal::text() }))
                     .hover(|s| s.opacity(0.88))
                     .cursor_pointer()
                     .child(div().flex_1().child(cur.label()))
                     .child(
                         div()
                             .text_size(sp(9.))
-                            .text_color(rgb(if open { ACCENT } else { MUTED }))
+                            .text_color(rgb(if open { pal::accent() } else { pal::muted() }))
                             .child("▼"),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3170,10 +3235,10 @@ impl App {
                 .px_3()
                 .h(px(item_h))
                 .text_size(sp(13.))
-                .text_color(rgb(if active { ACCENT } else { TEXT }))
-                .when(active, |d| d.bg(rgb(ACCENT_SOFT)))
+                .text_color(rgb(if active { pal::accent() } else { pal::text() }))
+                .when(active, |d| d.bg(rgb(pal::accent_soft())))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(HOVER)))
+                .hover(|s| s.bg(rgb(pal::hover())))
                 .child(
                     div()
                         .w(sp(12.))
@@ -3229,9 +3294,9 @@ impl App {
                     .w(px(w))
                     .py(px(6. * scale()))
                     .rounded_md()
-                    .bg(rgb(CARD))
+                    .bg(rgb(pal::card()))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal::border()))
                     // 第一项是「跟随系统」，其余四种语言之间拉一条细线：前者是
                     // 「怎么决定」，后者是「决定成什么」，两类不该混在一起读。
                     .child(mk_item(0, items[0].0, items[0].1, items[0].2, cx))
@@ -3240,7 +3305,7 @@ impl App {
                             .mx_3()
                             .my_1()
                             .h(px(1.))
-                            .bg(rgb(BORDER)),
+                            .bg(rgb(pal::border())),
                     )
                     .children(items[1..].iter().enumerate().map(|(i, (want, label, active))| {
                         mk_item(i + 1, *want, label, *active, cx)
@@ -3352,9 +3417,9 @@ impl App {
             .flex()
             .flex_col()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .overflow_hidden()
             .on_hover(move |hovered: &bool, _, app| {
                 let hovered = *hovered;
@@ -3383,7 +3448,7 @@ impl App {
                         div()
                             .text_size(sp(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .text_ellipsis()
                             .child(track.name.clone()),
                     )
@@ -3392,7 +3457,7 @@ impl App {
                         div()
                             .flex_shrink_0()
                             .text_size(sp(11.5))
-                            .text_color(rgb(GREEN))
+                            .text_color(rgb(pal::green()))
                             .child(tf!("已下 {} 个版本", "{} versions", vers.len())),
                     ),
             )
@@ -3407,13 +3472,13 @@ impl App {
                     .px_3()
                     .py_1()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HOVER)))
+                    .hover(|s| s.bg(rgb(pal::hover())))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_size(sp(12.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .text_ellipsis()
                             .child(format!("v{}", v.version.trim_start_matches('v'))),
                     )
@@ -3421,14 +3486,14 @@ impl App {
                         div()
                             .flex_shrink_0()
                             .text_size(sp(11.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(util::fmt_bytes(v.size)),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_size(sp(11.))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(pal::accent()))
                             .child(t("打开", "Open")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3444,7 +3509,7 @@ impl App {
                         .px_3()
                         .py_1()
                         .text_size(sp(11.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal::faint()))
                         .child(tf!("还有 {} 个更早的版本", "{} older versions", more)),
                 )
             })
@@ -3453,7 +3518,7 @@ impl App {
                     .px_3()
                     .pb_2()
                     .text_size(sp(11.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(pal::faint()))
                     .child(t("点一行打开所在文件夹", "Click a row to open its folder")),
             )
             .into_any_element()
@@ -3483,9 +3548,9 @@ impl App {
             .w(sp(272.))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(SIDEBAR))
+            .bg(rgb(pal::sidebar()))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .flex()
@@ -3499,13 +3564,13 @@ impl App {
                         div()
                             .text_size(sp(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal::muted()))
                             .child(t("追踪列表", "TRACKED")),
                     )
                     .child(
                         div()
                             .text_size(sp(12.5))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(if shown == self.tracks.len() {
                                 format!("{}", self.tracks.len())
                             } else {
@@ -3539,7 +3604,7 @@ impl App {
                                 .px_2()
                                 .py_2()
                                 .text_size(sp(12.5))
-                                .text_color(rgb(FAINT))
+                                .text_color(rgb(pal::faint()))
                                 .child(if needle.is_empty() {
                                     t(
                                         "还没有追踪项，点右上角「添加追踪」",
@@ -3563,7 +3628,7 @@ impl App {
                                     .pb_1()
                                     .text_size(sp(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(FAINT))
+                                    .text_color(rgb(pal::faint()))
                                     .child(group_label(&group)),
                             )
                             .children(rows.into_iter().map(|i| {
@@ -3589,8 +3654,8 @@ impl App {
                                     .px_2()
                                     .py_2()
                                     .rounded_md()
-                                    .when(is_sel, |d| d.bg(rgb(ACCENT_SOFT)))
-                                    .when(!is_sel, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                                    .when(is_sel, |d| d.bg(rgb(pal::accent_soft())))
+                                    .when(!is_sel, |d| d.hover(|s| s.bg(rgb(pal::hover()))))
                                     .cursor_pointer()
                                     .child(
                                         div()
@@ -3600,7 +3665,7 @@ impl App {
                                             } else {
                                                 FontWeight::NORMAL
                                             })
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(pal::text()))
                                             .text_ellipsis()
                                             .child(t.name.clone()),
                                     )
@@ -3615,7 +3680,7 @@ impl App {
                                                 .w_full()
                                                 .rounded_full()
                                                 // 比侧栏底色深一档，0% 也看得见轨道
-                                                .bg(rgb(0xDDE3EE))
+                                                .bg(rgb(pal::track()))
                                                 .child(
                                                     div()
                                                         .h_full()
@@ -3740,11 +3805,11 @@ impl App {
             return div()
                 .flex_1()
                 .h_full()
-                .bg(rgb(BG))
+                .bg(rgb(pal::bg()))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().text_color(rgb(FAINT)).child(t("左侧还没有追踪项", "Nothing tracked yet")));
+                .child(div().text_color(rgb(pal::faint())).child(t("左侧还没有追踪项", "Nothing tracked yet")));
         };
         let view = self.view();
         let sel = *self.candidate_sel.get(&track.id).unwrap_or(&0);
@@ -3755,7 +3820,7 @@ impl App {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(BG))
+            .bg(rgb(pal::bg()))
             .child(self.detail_header(&track, view.as_ref(), cx))
             .child(
                 div()
@@ -3815,7 +3880,7 @@ impl App {
                                             .child(
                                                 div()
                                                     .text_size(sp(12.5))
-                                                    .text_color(rgb(FAINT))
+                                                    .text_color(rgb(pal::faint()))
                                                     .child(t("更新说明", "Release notes")),
                                             )
                                             .child(div().flex_1())
@@ -3824,8 +3889,8 @@ impl App {
                                                 chip(
                                                     format!("copy-notes-{tid}"),
                                                     t("复制全文", "Copy all"),
-                                                    MUTED,
-                                                    0xF2F4F8,
+                                                    pal::muted(),
+                                                    pal::chip(),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let c = copy.clone();
@@ -3894,36 +3959,36 @@ impl App {
                 div()
                     .text_size(sp(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(pal::text()))
                     .child(t("下载队列", "Downloads")),
             )
             // 全部结束时不再显示「0 进行中」——那一行只是噪音。
             .when(running > 0, |d| {
                 d.child(badge(
                     tf!("{} 进行中", "{} active", running),
-                    ACCENT,
-                    ACCENT_SOFT,
+                    pal::accent(),
+                    pal::accent_soft(),
                 ))
             })
             .when(running == 0 && finished > 0, |d| {
                 d.child(
                     div()
                         .text_size(sp(12.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(pal::muted()))
                         .child(tf!("{} 项已结束", "{} finished", finished)),
                 )
             })
             .child(div().flex_1())
             .when(finished > 0, |d| {
                 d.child(
-                    chip("btn-clear", t("清空已结束", "Clear finished"), MUTED, 0xF2F4F8)
+                    chip("btn-clear", t("清空已结束", "Clear finished"), pal::muted(), pal::chip())
                         .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
                 )
             })
             // 顶栏那颗按钮已经能收起，这里再留一个同样的出口：面板摊在最底下时
             // 手边的「收起」比回到顶栏去找按钮少一次视线转移。
             .child(
-                chip("queue-toggle", t("收起", "Hide"), MUTED, 0xF2F4F8).on_click(
+                chip("queue-toggle", t("收起", "Hide"), pal::muted(), pal::chip()).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.queue_show = false;
                         cx.notify();
@@ -3934,9 +3999,9 @@ impl App {
         div()
             .flex()
             .flex_col()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(head)
             .child(
                 div()
@@ -4012,7 +4077,7 @@ impl App {
                             .child(
                                 div()
                                     .text_size(sp(13.))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .text_ellipsis()
                                     .min_w_0()
                                     .flex_1()
@@ -4025,7 +4090,7 @@ impl App {
                                     div()
                                         .max_w(sp(330.))
                                         .text_size(sp(12.))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(pal::muted()))
                                         .text_ellipsis()
                                         .flex_shrink_0()
                                         .child(detail),
@@ -4045,9 +4110,9 @@ impl App {
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(0xF2F4F8))
+                                        .bg(rgb(pal::chip()))
                                         .text_size(sp(12.))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(pal::text()))
                                         .cursor_pointer()
                                         .child(pause_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4071,9 +4136,9 @@ impl App {
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(0xF2F4F8))
+                                        .bg(rgb(pal::chip()))
                                         .text_size(sp(12.))
-                                        .text_color(rgb(TEXT))
+                                        .text_color(rgb(pal::text()))
                                         .cursor_pointer()
                                         .child(t("打开", "Open"))
                                         .on_click(cx.listener(move |_, _, _, _| {
@@ -4088,9 +4153,9 @@ impl App {
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(rgb(0xF2F4F8))
+                                            .bg(rgb(pal::chip()))
                                             .text_size(sp(12.))
-                                            .text_color(rgb(TEXT))
+                                            .text_color(rgb(pal::text()))
                                             .cursor_pointer()
                                             .child(t("目录", "Folder"))
                                             .on_click(cx.listener(move |_, _, _, _| {
@@ -4109,9 +4174,9 @@ impl App {
                                             .px_2()
                                             .py_1()
                                             .rounded_md()
-                                            .bg(rgb(ACCENT_SOFT))
+                                            .bg(rgb(pal::accent_soft()))
                                             .text_size(sp(12.))
-                                            .text_color(rgb(ACCENT))
+                                            .text_color(rgb(pal::accent()))
                                             .cursor_pointer()
                                             .child(t("重试", "Retry"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4127,9 +4192,9 @@ impl App {
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .bg(rgb(RED_SOFT))
+                                        .bg(rgb(pal::red_soft()))
                                         .text_size(sp(12.))
-                                        .text_color(rgb(RED))
+                                        .text_color(rgb(pal::red()))
                                         .cursor_pointer()
                                         .child(t("取消", "Cancel"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4147,7 +4212,7 @@ impl App {
                                 .w_full()
                                 .rounded_full()
                                 // 比页面底色深一档，0% 时也能看出这是条进度轨道
-                                .bg(rgb(0xDDE3EE))
+                                .bg(rgb(pal::track()))
                                 .child(
                                     div()
                                         .h_full()
@@ -4186,19 +4251,19 @@ impl App {
                         div()
                             .text_size(sp(21.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child(track.name.clone()),
                     )
-                    .child(badge(group_label(&track.group), MUTED, 0xF2F4F8))
+                    .child(badge(group_label(&track.group), pal::muted(), pal::chip()))
                     .when(track.kind != crate::model::SourceKind::GitHub, |d| {
                         // GitHub 分组和来源名一样，重复显示一个 badge 只是噪音。
-                        d.child(badge(track.kind.label(), MUTED, 0xF2F4F8))
+                        d.child(badge(track.kind.label(), pal::muted(), pal::chip()))
                     })
                     .when_some(track.last_checked, |d, ts| {
                         d.child(
                             div()
                                 .text_size(sp(12.))
-                                .text_color(rgb(FAINT))
+                                .text_color(rgb(pal::faint()))
                                 .child(tf!(
                                     "上次检查 {}",
                                     "checked {}",
@@ -4207,11 +4272,11 @@ impl App {
                         )
                     })
                     .when_some(track.last_error.clone(), |d, err| {
-                        d.child(badge(t("解析失败", "Failed"), RED, RED_SOFT))
+                        d.child(badge(t("解析失败", "Failed"), pal::red(), pal::red_soft()))
                             .child(
                                 div()
                                     .text_size(sp(12.5))
-                                    .text_color(rgb(RED))
+                                    .text_color(rgb(pal::red()))
                                     .text_ellipsis()
                                     .child(err),
                             )
@@ -4221,7 +4286,7 @@ impl App {
                         d.child(
                             div()
                                 .text_size(sp(12.5))
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(pal::accent()))
                                 .child(t("检查中…", "Checking…")),
                         )
                     })
@@ -4229,7 +4294,7 @@ impl App {
                         d.child(
                             div()
                                 .text_size(sp(13.5))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal::muted()))
                                 .child(ver_label(&v)),
                         )
                     })
@@ -4239,7 +4304,7 @@ impl App {
                         // 的版本清掉。
                         let id = track.id.clone();
                         d.child(
-                            btn("btn-mark-read", t("标为已读", "Mark read"), ORANGE_SOFT, ORANGE)
+                            btn("btn-mark-read", t("标为已读", "Mark read"), pal::orange_soft(), pal::orange())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mark_read(&id, cx);
                                 })),
@@ -4247,7 +4312,7 @@ impl App {
                     })
                     .child({
                         let id = track.id.clone();
-                        btn("btn-recheck", t("重新检查", "Refresh"), 0xF2F4F8, TEXT).on_click(cx.listener(
+                        btn("btn-recheck", t("重新检查", "Refresh"), pal::chip(), pal::text()).on_click(cx.listener(
                             move |this, _, _, cx| this.resolve_one(&id, cx),
                         ))
                     })
@@ -4255,11 +4320,11 @@ impl App {
                         let id = track.id.clone();
                         if self.confirm_delete.as_deref() == Some(track.id.as_str()) {
                             // 二次确认放在原地：弹一个确认对话框对移除一行来说太重。
-                            btn("btn-del-yes", t("确认删除", "Confirm"), RED_SOFT, RED).on_click(cx.listener(
+                            btn("btn-del-yes", t("确认删除", "Confirm"), pal::red_soft(), pal::red()).on_click(cx.listener(
                                 move |this, _, _, cx| this.delete_track(&id, cx),
                             ))
                         } else {
-                            btn("btn-del", t("删除", "Delete"), RED_SOFT, RED).on_click(cx.listener(
+                            btn("btn-del", t("删除", "Delete"), pal::red_soft(), pal::red()).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.confirm_delete = Some(id.clone());
                                     cx.notify();
@@ -4282,13 +4347,13 @@ impl App {
                             .rounded_md()
                             .text_size(sp(13.5))
                             .when(active, |d| {
-                                d.bg(rgb(CARD))
-                                    .text_color(rgb(TEXT))
+                                d.bg(rgb(pal::card()))
+                                    .text_color(rgb(pal::text()))
                                     .font_weight(FontWeight::SEMIBOLD)
                             })
                             .when(!active, |d| {
-                                d.text_color(rgb(MUTED))
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                d.text_color(rgb(pal::muted()))
+                                    .hover(|s| s.bg(rgb(pal::hover())))
                                     .cursor_pointer()
                             })
                             .child(t.label())
@@ -4309,19 +4374,19 @@ impl App {
             .gap_2()
             .p_5()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .text_size(sp(14.5))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(pal::muted()))
                     .child(t("还没有解析结果", "No release resolved yet")),
             )
             .child(
                 div()
                     .text_size(sp(13.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(pal::faint()))
                     .whitespace_normal()
                     .child(tf!("来源：{}", "Source: {}", track.url)),
             )
@@ -4352,9 +4417,9 @@ impl App {
             .gap_3()
             .p_5()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .flex()
@@ -4373,13 +4438,13 @@ impl App {
                                 div()
                                     .text_size(sp(28.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .child(ver_text.clone()),
                             )
                             .child(
                                 div()
                                     .text_size(sp(13.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(pal::muted()))
                                     .text_ellipsis()
                                     .child(tf!(
                                         "{} · 发布于 {} · 来源 {}",
@@ -4401,17 +4466,17 @@ impl App {
                                 false => t("备选版本", "Alternative").to_string(),
                             },
                         };
-                        d.child(badge(label, ORANGE, ORANGE_SOFT))
+                        d.child(badge(label, pal::orange(), pal::orange_soft()))
                     })
                     .when(sel == 0 && track.has_update(), |d| {
-                        d.child(badge(t("发现新版本", "New version"), ORANGE, ORANGE_SOFT))
+                        d.child(badge(t("发现新版本", "New version"), pal::orange(), pal::orange_soft()))
                     })
                     .child(
                         chip(
                             format!("copy-ver-{}", track.id),
                             t("复制版本", "Copy version"),
-                            MUTED,
-                            0xF2F4F8,
+                            pal::muted(),
+                            pal::chip(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy(ver_text.clone(), What::Version, cx);
@@ -4421,15 +4486,15 @@ impl App {
                         chip(
                             format!("copy-page-{}", track.id),
                             t("复制链接", "Copy link"),
-                            MUTED,
-                            0xF2F4F8,
+                            pal::muted(),
+                            pal::chip(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy(copy_url.clone(), What::PageLink, cx);
                         })),
                     )
                     .child(
-                        btn("btn-open-page", t("打开来源页", "Open page"), 0xF2F4F8, TEXT).on_click(cx.listener(
+                        btn("btn-open-page", t("打开来源页", "Open page"), pal::chip(), pal::text()).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 let _ = open::that_detached(&url);
                                 this.toast(
@@ -4480,8 +4545,8 @@ impl App {
                                             "Read the full notes ({} chars)",
                                             full.chars().count()
                                         ),
-                                        ACCENT,
-                                        ACCENT_SOFT,
+                                        pal::accent(),
+                                        pal::accent_soft(),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.tab = Tab::Notes;
@@ -4496,7 +4561,7 @@ impl App {
                 let mut row = div().flex().flex_row().gap_2().items_center().child(
                     div()
                         .text_size(sp(12.5))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal::faint()))
                         .child(t("版本候选", "Candidates")),
                 );
                 for (i, c) in r.candidates.iter().enumerate() {
@@ -4509,9 +4574,9 @@ impl App {
                             .py_1()
                             .rounded_md()
                             .text_size(sp(12.5))
-                            .when(c.prerelease, |d| d.text_color(rgb(ORANGE)))
-                            .when(active, |d| d.bg(rgb(ACCENT_SOFT)))
-                            .when(!active, |d| d.hover(|s| s.bg(rgb(HOVER))).cursor_pointer())
+                            .when(c.prerelease, |d| d.text_color(rgb(pal::orange())))
+                            .when(active, |d| d.bg(rgb(pal::accent_soft())))
+                            .when(!active, |d| d.hover(|s| s.bg(rgb(pal::hover()))).cursor_pointer())
                             .child(c.tab_label())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.candidate_sel.insert(id.clone(), i);
@@ -4548,6 +4613,25 @@ impl Render for App {
             ));
             self.title_lang = Some(lang);
         }
+        // 主题：每帧按「配置 / AM_THEME + 窗口当前外观」重算一次并写回全局调色板。
+        // 系统切换深浅色时 GPUI 会回调外观观察者，我们只要 `notify` 一下让这一帧
+        // 重画即可 —— 重画时这里就会读到新的 `window.appearance()`。首次绘制时顺带
+        // 把订阅挂上（`&mut Window` 只有这一处拿得到）。
+        if self.appearance_sub.is_none() {
+            self.appearance_sub = Some(cx.observe_window_appearance(window, |_, _, cx| {
+                cx.notify();
+            }));
+        }
+        let mode = self.theme_env.as_deref().unwrap_or(&self.cfg.theme);
+        let dark = pal::resolve(mode, system_is_dark(window.appearance()));
+        pal::apply(dark);
+        // Windows 的原生标题栏是系统画的，GPUI 只在系统外观变化时才调 DWM。应用里
+        // 手动切了主题（或系统浅、应用深）时标题栏会落单，所以这里按「实际深色」
+        // 再同步一次，变没变由 `titlebar_dark` 记账，省掉每帧一次 DWM 调用。
+        if self.titlebar_dark != Some(dark) {
+            sync_native_titlebar(window, dark);
+            self.titlebar_dark = Some(dark);
+        }
         // 正文文本按确定宽度换行：taffy 给自动宽度的换行文本量高度时用的是
         // min-content 宽度（最长单词的宽度），于是卡片下半截会多出几百像素空白。
         // 这里按窗口宽度减去侧栏、内边距与边框算一个安全宽度传下去；370 是侧栏
@@ -4561,9 +4645,9 @@ impl Render for App {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BG))
+            .bg(rgb(pal::bg()))
             .font_family(font)
-            .text_color(rgb(TEXT))
+            .text_color(rgb(pal::text()))
             .track_focus(&self.root_focus)
             // AM_LOG_MOUSE=1：把鼠标事件与缩放因子打到 stderr，排查「点了没反应」时用。
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(
@@ -4630,9 +4714,9 @@ impl Render for App {
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(0xFFFFFF))
+                        .bg(rgb(pal::card()))
                         .text_size(sp(12.))
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(pal::text()))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.85))
                         .child(text)
@@ -4643,7 +4727,7 @@ impl Render for App {
                     .gap_1()
                     .px_5()
                     .py_2()
-                    .bg(rgb(ORANGE_SOFT))
+                    .bg(rgb(pal::orange_soft()))
                     .child(
                         div()
                             .flex()
@@ -4652,7 +4736,7 @@ impl Render for App {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_color(rgb(ORANGE))
+                                    .text_color(rgb(pal::orange()))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("!"),
                             )
@@ -4660,7 +4744,7 @@ impl Render for App {
                                 div()
                                     .flex_1()
                                     .text_size(sp(13.))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .child(tf!(
                                         "{} 个数据文件未能读取，本次已改用默认内容",
                                         "{} data file(s) could not be read — this session fell back to defaults",
@@ -4704,7 +4788,7 @@ impl Render for App {
                         let what = damage_text(&i.what);
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal::muted()))
                             .whitespace_normal()
                             .child(tf!(
                                 "· {} {}，本次使用{}。{}",
@@ -4753,11 +4837,11 @@ impl Render for App {
                             .px_4()
                             .py_2()
                             .rounded_lg()
-                            .bg(gpui::rgba(0x111827F2))
+                            .bg(gpui::rgba(pal::toast_bg()))
                             .border_1()
-                            .border_color(gpui::rgba(0xFFFFFF1F))
+                            .border_color(gpui::rgba(pal::toast_border()))
                             .text_size(sp(13.))
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(rgb(pal::toast_fg()))
                             .child(msg),
                     )
             }))
@@ -4830,18 +4914,75 @@ fn ui_font() -> &'static str {
     }
 }
 
+/// 系统当前是否偏好深色。`AM_SYSTEM_DARK=1|0` 可以把系统「假扮」成深/浅色 ——
+/// 只用于截图与排障：本机系统常年浅色时，验证「跟随系统」的深色分支不必去改
+/// Windows 个性化设置。
+fn system_is_dark(appearance: gpui::WindowAppearance) -> bool {
+    match std::env::var("AM_SYSTEM_DARK").ok().as_deref() {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => matches!(
+            appearance,
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ),
+    }
+}
+
+/// 把原生标题栏的深浅色与界面主题对齐（仅 Windows 有这回事；其它平台标题栏本来
+/// 就由系统/桌面环境按主题画，或者根本没有装饰）。
+///
+/// GPUI 自己也会在系统外观变化时调 `DwmSetWindowAttribute`，但它只知道系统是浅
+/// 还是深，管不到「系统浅色而应用手动选了深色」这种情况。所以这里按实际主题补一刀。
+/// 属性号 20 是 Win10 20H1 之后的 `DWMWA_USE_IMMERSIVE_DARK_MODE`，更早的版本只有
+/// 19；两个都试，失败也就算了（顶多标题栏不跟着变，不影响功能）。
+#[cfg(windows)]
+fn sync_native_titlebar(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut core::ffi::c_void,
+            attribute: u32,
+            value: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    // 必须走 trait 的限定调用：`Window` 自己也有个同名方法，返回的是 GPUI 的
+    // `AnyWindowHandle`（不是原生句柄），直接调会优先命中那一个。
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    let flag: i32 = if dark { 1 } else { 0 };
+    let ptr = &flag as *const i32 as *const core::ffi::c_void;
+    let size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        if DwmSetWindowAttribute(hwnd, 20, ptr, size) != 0 {
+            DwmSetWindowAttribute(hwnd, 19, ptr, size);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_native_titlebar(_window: &Window, _dark: bool) {}
+
 fn track_status(track: &Track) -> (String, u32) {
     if let Some(err) = &track.last_error {
         let short: String = err.chars().take(18).collect();
-        return (tf!("解析失败 · {}", "failed · {}", short), RED);
+        return (tf!("解析失败 · {}", "failed · {}", short), pal::red());
     }
     if let Some(r) = &track.release {
         if track.has_update() {
-            return (tf!("↑ 新版本 {}", "↑ new {}", r.version), ORANGE);
+            return (tf!("↑ 新版本 {}", "↑ new {}", r.version), pal::orange());
         }
-        return (ver_label(&r.version), GREEN);
+        return (ver_label(&r.version), pal::green());
     }
-    (t("等待首次检查", "waiting for first check").to_string(), FAINT)
+    (t("等待首次检查", "waiting for first check").to_string(), pal::faint())
 }
 
 /// 版本号前面那个 `v`：只有数字开头的才加。`nightly 20261031` 前面挂个 v 会变成
@@ -4912,18 +5053,18 @@ fn toggle(
         .px_2()
         .py_1()
         .rounded_md()
-        .bg(rgb(if on { ACCENT_SOFT } else { 0xF2F4F8 }))
+        .bg(rgb(if on { pal::accent_soft() } else { pal::chip() }))
         .cursor_pointer()
         .child(
             div()
                 .w(sp(12.))
                 .h(sp(12.))
                 .rounded_sm()
-                .bg(rgb(if on { ACCENT } else { 0xFFFFFF }))
+                .bg(rgb(if on { pal::accent_bg() } else { pal::card() }))
                 .border_1()
-                .border_color(rgb(if on { ACCENT } else { BORDER })),
+                .border_color(rgb(if on { pal::accent() } else { pal::border() })),
         )
-        .child(div().text_size(sp(12.5)).text_color(rgb(TEXT)).child(text))
+        .child(div().text_size(sp(12.5)).text_color(rgb(pal::text())).child(text))
         .on_click(cx.listener(move |this, _, _, cx| {
             apply(this);
             cx.notify();
@@ -5012,7 +5153,7 @@ impl App {
         } else {
             format!("{masked_before}{masked_after}")
         };
-        let color = if empty && !focused { FAINT } else { TEXT };
+        let color = if empty && !focused { pal::faint() } else { pal::text() };
         let height = if tf.multiline { sp(78.) } else { sp(30.) };
         let focus = tf.focus.clone();
         // 输入框没有拖选，选区只可能来自 Ctrl+A 或右键「全选」，所以要么是整段、
@@ -5072,10 +5213,10 @@ impl App {
                         color: if caret == Some(s) && !self.caret_on {
                             gpui::hsla(0., 0., 0., 0.)
                         } else {
-                            rgb(TEXT).into()
+                            rgb(pal::text()).into()
                         },
                         // 与正文选区同一个口径（主色 25%）：浅底上够看清，又不会把字糊住。
-                        background_color: selected.then(|| gpui::rgba(0x2563EB40).into()),
+                        background_color: selected.then(|| gpui::rgba(pal::sel_bg()).into()),
                         underline: None,
                         strikethrough: None,
                     }
@@ -5106,9 +5247,9 @@ impl App {
             .px_2()
             .py_2()
             .rounded_md()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(if focused { ACCENT } else { BORDER }))
+            .border_color(rgb(if focused { pal::accent() } else { pal::border() }))
             .text_size(sp(13.))
             .text_color(rgb(color))
             .whitespace_normal()
@@ -5172,7 +5313,7 @@ impl App {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x0F172A73))
+            .bg(gpui::rgba(pal::overlay()))
             .child(
                 div()
                     .flex()
@@ -5185,9 +5326,9 @@ impl App {
                     // 卡片继续长高（max-height 形同虚设），必须显式允许它缩小。
                     .min_h_0()
                     .rounded_lg()
-                    .bg(rgb(CARD))
+                    .bg(rgb(pal::card()))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(pal::border()))
                     .overflow_hidden()
                     .child(
                         div()
@@ -5197,13 +5338,13 @@ impl App {
                             .px_5()
                             .py_3()
                             .border_b_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(pal::border()))
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(sp(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .child(title),
                             )
                             .child(
@@ -5213,8 +5354,8 @@ impl App {
                                     .py_1()
                                     .rounded_md()
                                     .text_size(sp(13.))
-                                    .text_color(rgb(MUTED))
-                                    .hover(|s| s.bg(rgb(HOVER)))
+                                    .text_color(rgb(pal::muted()))
+                                    .hover(|s| s.bg(rgb(pal::hover())))
                                     .cursor_pointer()
                                     .child("✕")
                                     .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
@@ -5253,7 +5394,7 @@ impl App {
             .child(
                 div()
                     .text_size(sp(13.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(pal::muted()))
                     .whitespace_normal()
                     .child(hint),
             )
@@ -5266,11 +5407,11 @@ impl App {
                         .gap_1()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(ORANGE_SOFT))
+                        .bg(rgb(pal::orange_soft()))
                         .child(
                             div()
                                 .text_size(sp(12.5))
-                                .text_color(rgb(ORANGE))
+                                .text_color(rgb(pal::orange()))
                                 .child(tf!(
                                     "有 {} 行没能识别（已忽略）：",
                                     "{} line(s) could not be parsed (ignored):",
@@ -5280,7 +5421,7 @@ impl App {
                         .children(self.add_skipped.iter().take(4).map(|s| {
                             div()
                                 .text_size(sp(12.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(pal::muted()))
                                 .text_ellipsis()
                                 .child(s.clone())
                         })),
@@ -5293,18 +5434,18 @@ impl App {
                     .items_center()
                     .gap_2()
                     .child(
-                        btn("btn-add-ok", t("解析并添加", "Add"), ACCENT, 0xFFFFFF)
+                        btn("btn-add-ok", t("解析并添加", "Add"), pal::accent_bg(), pal::on_accent())
                             .on_click(cx.listener(|this, _, _, cx| this.submit_add(cx))),
                     )
                     .child(
-                        btn("btn-add-cancel", t("取消", "Cancel"), 0xF2F4F8, TEXT)
+                        btn("btn-add-cancel", t("取消", "Cancel"), pal::chip(), pal::text())
                             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(t("Ctrl+V 粘贴 · Esc 关闭", "Ctrl+V to paste · Esc to close")),
                     ),
             );
@@ -5322,7 +5463,7 @@ impl App {
             div()
                 .text_size(sp(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED))
+                .text_color(rgb(pal::muted()))
                 .child(text)
         };
         // 小方按钮：加减计数都靠它，避免再引入一个输入框。
@@ -5332,10 +5473,10 @@ impl App {
                 .px_3()
                 .py_1()
                 .rounded_md()
-                .bg(rgb(0xF2F4F8))
+                .bg(rgb(pal::chip()))
                 .text_size(sp(14.5))
-                .text_color(rgb(TEXT))
-                .hover(|s| s.bg(rgb(HOVER)))
+                .text_color(rgb(pal::text()))
+                .hover(|s| s.bg(rgb(pal::hover())))
                 .cursor_pointer()
                 .child(text)
         };
@@ -5354,15 +5495,18 @@ impl App {
                 t("下载根目录", "Download folder"),
                 cx,
             )))
-            .child(btn("btn-pick-dir", t("浏览…", "Browse…"), 0xF2F4F8, TEXT).on_click(
+            .child(btn("btn-pick-dir", t("浏览…", "Browse…"), pal::chip(), pal::text()).on_click(
                 cx.listener(|this, _, _, cx| this.pick_dir(cx)),
             ));
 
+        // 行距比其它弹窗紧一档：加一行就得把「保存 / 取消」挤出滚动区，而这两个
+        // 按钮是用户进这个弹窗的主要目的。`py_4` 也是同一笔账。
         let body = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
+            .gap_2()
+            .px_5()
+            .py_4()
             .child(label(t("下载目录", "Download folder")))
             .child(dir_row)
             .child(label(t(
@@ -5401,7 +5545,7 @@ impl App {
                         div()
                             .min_w(sp(48.))
                             .text_size(sp(13.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child(format!("{conc}")),
                     )
                     .child(step_btn("btn-conc-more", "+").on_click(cx.listener(
@@ -5429,7 +5573,7 @@ impl App {
                         div()
                             .min_w(sp(78.))
                             .text_size(sp(13.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child(if interval == 0 {
                                 t("已关闭", "off").to_string()
                             } else {
@@ -5481,7 +5625,23 @@ impl App {
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
+                            .child(t("切换后立即生效", "Applied immediately")),
+                    ),
+            )
+            .child(label(t("外观", "Appearance")))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    // 只有三个选项，做成下拉反而多点一下；选中即生效并落盘，和语言一个规矩。
+                    .child(self.theme_picker(cx))
+                    .child(
+                        div()
+                            .text_size(sp(12.))
+                            .text_color(rgb(pal::faint()))
                             .child(t("切换后立即生效", "Applied immediately")),
                     ),
             )
@@ -5502,7 +5662,7 @@ impl App {
                         div()
                             .min_w(sp(78.))
                             .text_size(sp(13.))
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child(format!("{}%", (ui_scale * 100.0).round() as i32)),
                     )
                     .child(step_btn("btn-scale-more", "+").on_click(cx.listener(
@@ -5511,7 +5671,7 @@ impl App {
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(t(
                                 "只影响界面，不影响下载内容",
                                 "affects the UI only",
@@ -5525,18 +5685,18 @@ impl App {
                     .items_center()
                     .gap_2()
                     .child(
-                        btn("btn-set-ok", t("保存", "Save"), ACCENT, 0xFFFFFF)
+                        btn("btn-set-ok", t("保存", "Save"), pal::accent_bg(), pal::on_accent())
                             .on_click(cx.listener(|this, _, _, cx| this.submit_settings(cx))),
                     )
                     .child(
-                        btn("btn-set-cancel", t("取消", "Cancel"), 0xF2F4F8, TEXT)
+                        btn("btn-set-cancel", t("取消", "Cancel"), pal::chip(), pal::text())
                             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(tf!(
                                 "v{} · 数据目录 {}",
                                 "v{} · data folder {}",
@@ -5565,15 +5725,15 @@ impl App {
                 d.child(
                     div()
                         .text_size(sp(13.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal::faint()))
                         .child(t("还没有下载记录", "No downloads yet")),
                 )
             })
             .children(rows.iter().map(|r| {
                 let color = if r.status == "完成" {
-                    if r.sha_ok == Some(false) { ORANGE } else { GREEN }
+                    if r.sha_ok == Some(false) { pal::orange() } else { pal::green() }
                 } else {
-                    RED
+                    pal::red()
                 };
                 div()
                     .flex()
@@ -5582,7 +5742,7 @@ impl App {
                     .px_2()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(0xFAFBFD))
+                    .bg(rgb(pal::sidebar()))
                     .child(
                         div()
                             .flex()
@@ -5593,7 +5753,7 @@ impl App {
                                 div()
                                     .flex_1()
                                     .text_size(sp(13.))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .text_ellipsis()
                                     .child(format!("{} · {}", r.app, r.file)),
                             )
@@ -5607,7 +5767,7 @@ impl App {
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal::muted()))
                             .text_ellipsis()
                             .child(format!(
                                 "v{} · {} · {}{}{}",
@@ -5631,7 +5791,7 @@ impl App {
                         d.child(
                             div()
                                 .text_size(sp(12.))
-                                .text_color(rgb(RED))
+                                .text_color(rgb(pal::red()))
                                 .text_ellipsis()
                                 .child(e),
                         )
@@ -5644,7 +5804,7 @@ impl App {
                     .gap_2
                     ()
                     .child(
-                        btn("btn-hist-clear", t("清空历史", "Clear history"), RED_SOFT, RED)
+                        btn("btn-hist-clear", t("清空历史", "Clear history"), pal::red_soft(), pal::red())
                             .on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.history.clear();
@@ -5657,7 +5817,7 @@ impl App {
                     .child(
                         div()
                             .text_size(sp(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(count_text(
                                 self.history.len(),
                                 " 条记录",
@@ -5708,9 +5868,9 @@ impl App {
             .gap_2()
             .p_4()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(pal::card()))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(pal::border()))
             .child(
                 div()
                     .flex()
@@ -5721,13 +5881,13 @@ impl App {
                         div()
                             .text_size(sp(14.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(pal::text()))
                             .child(t("附件", "Files")),
                     )
                     .child(
                         div()
                             .text_size(sp(12.5))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(pal::faint()))
                             .child(count_text(assets.len(), " 个", " total", " total", " 件", "개")),
                     ),
             )
@@ -5735,7 +5895,7 @@ impl App {
                 d.child(
                     div()
                         .text_size(sp(13.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(pal::faint()))
                         .child(t(
                             "该来源没有列出可下载文件",
                             "This source lists no downloadable files",
@@ -5764,7 +5924,7 @@ impl App {
                     .px_2()
                     .py_2()
                     .rounded_md()
-                    .hover(|s| s.bg(rgb(HOVER)))
+                    .hover(|s| s.bg(rgb(pal::hover())))
                     .child(
                         div()
                             .flex()
@@ -5775,14 +5935,14 @@ impl App {
                             .child(
                                 div()
                                     .text_size(sp(13.5))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(pal::text()))
                                     .text_ellipsis()
                                     .child(a.name.clone()),
                             )
                             .child(
                                 div()
                                     .text_size(sp(12.))
-                                    .text_color(rgb(FAINT))
+                                    .text_color(rgb(pal::faint()))
                                     .text_ellipsis()
                                     .child(format!(
                                         "{}{}{}",
@@ -5806,8 +5966,8 @@ impl App {
                             } else {
                                 t("页面", "page")
                             },
-                            if direct { GREEN } else { MUTED },
-                            if direct { GREEN_SOFT } else { 0xF2F4F8 },
+                            if direct { pal::green() } else { pal::muted() },
+                            if direct { pal::green_soft() } else { pal::chip() },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_asset(&btid, &bver, &badge_asset, &bpg, cx);
@@ -5817,8 +5977,8 @@ impl App {
                         chip(
                             format!("copy-{}-{}", track_id, a.name),
                             t("复制", "Copy"),
-                            MUTED,
-                            0xF2F4F8,
+                            pal::muted(),
+                            pal::chip(),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy(copy_text.clone(), What::AssetLink(copy_name.clone()), cx);
@@ -5831,9 +5991,9 @@ impl App {
                             .px_3()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(if direct { ACCENT } else { 0xF2F4F8 }))
+                            .bg(rgb(if direct { pal::accent_bg() } else { pal::chip() }))
                             .text_size(sp(12.5))
-                            .text_color(rgb(if direct { 0xFFFFFF } else { TEXT }))
+                            .text_color(rgb(if direct { pal::on_accent() } else { pal::text() }))
                             .hover(|s| s.opacity(0.88))
                             .cursor_pointer()
                             .child(if direct {
@@ -5858,9 +6018,9 @@ fn history_card(hist: &[crate::model::VersionEntry]) -> impl IntoElement {
         .gap_3()
         .p_5()
         .rounded_lg()
-        .bg(rgb(CARD))
+        .bg(rgb(pal::card()))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(pal::border()))
         .children(hist.iter().map(|h| {
             div()
                 .flex()
@@ -5877,13 +6037,13 @@ fn history_card(hist: &[crate::model::VersionEntry]) -> impl IntoElement {
                             div()
                                 .text_size(sp(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(pal::text()))
                                 .child(h.version.clone()),
                         )
                         .child(
                             div()
                                 .text_size(sp(12.))
-                                .text_color(rgb(FAINT))
+                                .text_color(rgb(pal::faint()))
                                 .child(h.date.clone().unwrap_or_default()),
                         ),
                 )
@@ -5891,7 +6051,7 @@ fn history_card(hist: &[crate::model::VersionEntry]) -> impl IntoElement {
                     d.child(
                         div()
                             .text_size(sp(13.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(pal::muted()))
                             .text_ellipsis()
                             .child(h.title.clone()),
                     )

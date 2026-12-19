@@ -95,6 +95,7 @@ dependencies = [
  "log",
  "open",
  "percent-encoding",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "rfd",
