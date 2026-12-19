@@ -22,12 +22,32 @@ use crate::http::Http;
 use crate::model::{platform_of, Asset, AssetKind, Release, Track};
 use crate::util;
 
-fn h2_anchor_re() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r#"(?is)<h[23][^>]*>.*?<a[^>]+href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>.*?</h[23]>"#)
-            .unwrap()
-    })
+/// Anchors directly inside `<h2>` / `<h3>` blocks — the classic "result title is
+/// a heading" template.
+///
+/// The block is matched first and the anchor looked up inside it, rather than one
+/// `<h[23]>.*?<a.*?</h[23]>` pattern: the greedy-across-blocks version paired a
+/// sidebar `<h3>热门搜索</h3>` with whatever `<a>` came *after* the closing tag
+/// (pc528's search page), producing two bogus results that then short-circuited
+/// the whole fallback path.
+fn heading_links(body: &str) -> Vec<(String, String)> {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static ANCHOR: OnceLock<Regex> = OnceLock::new();
+    let block = BLOCK.get_or_init(|| Regex::new(r#"(?is)<h[23]\b[^>]*>(.*?)</h[23]\s*>"#).unwrap());
+    let anchor = ANCHOR.get_or_init(|| {
+        Regex::new(r#"(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#).unwrap()
+    });
+    let mut out = Vec::new();
+    for c in block.captures_iter(body) {
+        let inner = c.get(1).map(|m| m.as_str()).unwrap_or("");
+        if let Some(a) = anchor.captures(inner) {
+            out.push((
+                a.get(1).map(|m| m.as_str()).unwrap_or("").to_string(),
+                a.get(2).map(|m| m.as_str()).unwrap_or("").to_string(),
+            ));
+        }
+    }
+    out
 }
 
 fn date_re() -> &'static Regex {
@@ -286,9 +306,8 @@ fn looks_like_listing(body: &str, base: &str) -> bool {
         return true;
     }
     let mut hits = 0;
-    for c in h2_anchor_re().captures_iter(body) {
-        let href = c.get(1).map(|m| m.as_str()).unwrap_or("");
-        if is_internal(href, base) {
+    for (href, _) in heading_links(body) {
+        if is_internal(&href, base) {
             hits += 1;
         }
     }
@@ -307,10 +326,9 @@ fn parse_results(body: &str, base: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
 
     // Preferred: anchors wrapped in a result heading.
-    for c in h2_anchor_re().captures_iter(body) {
-        let href = c.get(1).map(|m| m.as_str()).unwrap_or("");
-        let title = html::to_text(c.get(2).map(|m| m.as_str()).unwrap_or(""));
-        push_result(&mut out, base, href, title);
+    for (href, inner) in heading_links(body) {
+        let title = html::to_text(&inner);
+        push_result(&mut out, base, &href, title);
     }
     // Card templates (`<a class="article-title">`): masuit.org, many blog themes.
     if out.len() < 2 {
@@ -318,11 +336,14 @@ fn parse_results(body: &str, base: &str) -> Vec<(String, String)> {
             push_result(&mut out, base, &href, title);
         }
     }
-    if out.len() >= 2 {
-        return out;
-    }
 
     // Fallback: any internal article-looking anchor with a decent label.
+    //
+    // Always appended (deduped by URL) instead of only when the preferred passes
+    // came up short: themes change their result markup (pc528 moved to
+    // `<article class="search-entry-title"><a class="srm">`), and stopping at
+    // "two links found" let two sidebar links hide the real results. Extra
+    // candidates are harmless — `pick_best` scores by title relevance.
     for a in html::anchors(body) {
         if !(a.href.ends_with(".html") || a.href.contains(".html?")) {
             continue;
@@ -983,6 +1004,62 @@ mod tests {
         assert_eq!(best.0, "https://masuit.org/1555");
         // Highlight `<span>`s around the keyword leave a stray space behind.
         assert_eq!(best.1, "硬件检测工具——HWiNFO 8.53中文版");
+    }
+
+    /// pc528's search page after its theme refresh: results are
+    /// `<article class="search-entry-title"><a class="srm">` (no heading, no
+    /// title-ish class on the anchor), with the keyword split across `<r>/<z>/<g>`
+    /// tags. Sidebar widgets are `<h3 class="widget-title">`; a `<h3>…</h3>` block
+    /// must not borrow an `<a>` from outside the closing tag.
+    const PC528_SEARCH: &str = r#"
+        <main>
+          <div class="search-page search-page-title">
+            <article class="search-entry-title scl">
+              <span class="search-inf"><time datetime="2026-12-14 11:37:00">12月14日</time></span>
+              <a class="srm" href="https://www.pc528.net/26h2-26300-g.html" target="_blank"><r>【不忘初心游戏版】Windows11 26H2（26300.10253）X64 无更新[精简版][3.43G](2026.12.14)</r> <z>苹果mac字体 </z><g>建议 Ultra 系列 CPU 或同级别</g></a>
+            </article>
+            <article class="search-entry-title scl">
+              <span class="search-inf"><time datetime="2026-12-13 22:44:11">12月13日</time></span>
+              <a class="srm" href="https://www.pc528.net/windows11-26h1-game.html" target="_blank"><r>【不忘初心游戏版】Windows11 26H1（28000.3784）X64 无更新[精简版][3.93G](2026.12.13)</r> <z>苹果mac字体 </z><g>建议 Ultra 系列 CPU 或同级别</g></a>
+            </article>
+          </div>
+        </main>
+        <div id="sidebar">
+          <h3 class="searches-title recently-searches-title">热门搜索</h3>
+          <a class="s" href="https://www.pc528.net/?s=qq">qq</a>
+          <h3 class="widget-title">其他栏目</h3>
+          <a class="s" href="https://www.pc528.net/favorites.html">网址收藏</a>
+          <a class="s" href="https://www.pc528.net/registered.html">注册</a>
+        </div>
+    "#;
+
+    #[test]
+    fn pc528_search_results_are_found() {
+        let cands = parse_results(PC528_SEARCH, "https://www.pc528.net/?s=Windows11");
+        assert!(
+            cands.iter().any(|(u, _)| u == "https://www.pc528.net/26h2-26300-g.html"),
+            "{cands:?}"
+        );
+        // The `/?s=qq` sidebar link lives after a closed `</h3>` and is not `.html`.
+        assert!(!cands.iter().any(|(u, _)| u.contains("?s=qq")), "{cands:?}");
+        let best = pick_best(cands, "Windows11 26H2 不忘初心游戏版").expect("应命中 26H2 游戏版");
+        assert_eq!(best.0, "https://www.pc528.net/26h2-26300-g.html");
+        assert!(best.1.contains("26300.10253"), "{}", best.1);
+        // `<r>/<z>/<g>` wrappers are stripped out of the title.
+        assert!(!best.1.contains('<'), "{}", best.1);
+    }
+
+    #[test]
+    fn heading_links_stay_inside_their_block() {
+        let body = r#"
+            <h2 class="post-title"><a href="/a.html">Alpha 1.0</a></h2>
+            <h3 class="widget-title">Sidebar</h3>
+            <a href="/outside.html">Outside link</a>
+            <h2><a href="/b.html">Beta <span>2.0</span></a></h2>
+        "#;
+        let got = heading_links(body);
+        let hrefs: Vec<&str> = got.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hrefs, vec!["/a.html", "/b.html"], "{got:?}");
     }
 
     #[test]
